@@ -1,9 +1,9 @@
 # Legendary-OrangePi-i96
 An image for the Orange Pi i96 made from fixes around the internet as well as a set of build system modifications (to the official OrangePi_Build tool) to be able to build it yourself if desired.  Debian Bullseye (11) is available.<br>
 <br>
-<strong>You do not have to build this yourself.</strong>  Images are available <a href="https://github.com/TheRemote/Legendary-OrangePi-i96/releases">here in the releases section</a>.<br>
+<strong>You do not have to build this yourself.</strong>  Images from V1.38 on are available <a href="../../releases">in this repository's releases section</a>, V1.37 and older in <a href="https://github.com/TheRemote/Legendary-OrangePi-i96/releases">the original author's releases section</a>.<br>
 <br>
-Kernel releases (zImage and modules) that add the SR9700 / QF9700 USB Ethernet driver and the USB port fix are available <a href="../../releases">in this repository's releases section</a>.  They install on top of an existing image, see Kernel Releases below.<br>
+Each release also contains its kernel (zImage and modules) on its own, which installs on top of an existing image, see Releases below.<br>
 <br>
 The original author's blog post that birthed this image is located at <a href="https://jamesachambers.com/orange-pi-i96-getting-started-guide/">https://jamesachambers.com/orange-pi-i96-getting-started-guide/</a>.<br>
 <br>
@@ -33,6 +33,9 @@ The original author's blog post that birthed this image is located at <a href="h
 </ol>
 
 <h2>First Startup Instructions</h2>
+Log in as orangepi / orangepi or root / orangepi and change both passwords:
+<pre>passwd
+sudo passwd root</pre>
 Set correct timezone:
 <pre>sudo dpkg-reconfigure tzdata</pre>
 Sync time:
@@ -57,7 +60,7 @@ Debian's own support for Debian 11 (bullseye) ended on 31 August 2026, and its p
 <br>
 Images built from this repository use Freexian's <a href="https://www.freexian.com/lts/extended/">Extended LTS</a> repository instead.  It carries the full Debian 11 archive plus security updates until June 2031, for the base system and the packages used by Freexian's paying customers.  It is not an official Debian service.<br>
 <br>
-To switch an existing image, including the images linked at the top:
+To switch an existing install of V1.37 or older:
 <pre>wget https://deb.freexian.com/extended-lts/pool/main/f/freexian-archive-keyring/freexian-archive-keyring_2022.06.08_all.deb
 sudo dpkg -i freexian-archive-keyring_2022.06.08_all.deb
 echo "deb http://deb.freexian.com/extended-lts bullseye main contrib non-free" | sudo tee /etc/apt/sources.list.d/extended-lts.list
@@ -80,19 +83,27 @@ You may now build the image the same way I did!<br>
 Debian images are bootstrapped from Freexian's Extended LTS repository (see Debian 11 Extended LTS above), so the repository server option only applies to Ubuntu.<br>
 Ubuntu is not building correctly yet.<br>
 <br>
+To build the Debian Bullseye server image without OrangePi_Build's menus, use <code>.github/scripts/build-image.sh</code>, see Releases below.<br>
+<br>
 
-<h2>Kernel Releases</h2>
-GitHub Actions (<code>.github/workflows/kernel.yml</code>) builds the kernel on every change to <code>OrangePiRDA/kernel</code>. Pushing a tag that matches <code>CONFIG_LOCALVERSION</code> in <code>i96_linux_defconfig</code> (<code>1.38</code> for <code>-legendary-v1.38</code>) publishes the build as a release with instructions for installing it on a running board:
+<h2>Releases</h2>
+GitHub Actions (<code>.github/workflows/build.yml</code>) builds the kernel on every change to <code>OrangePiRDA</code>.  The image takes longer, since its packages are installed under qemu, so it is only built for releases and when the workflow is started by hand from the Actions tab; the files are then attached to the run.<br>
+<br>
+Pushing a tag that matches <code>CONFIG_LOCALVERSION</code> in <code>i96_linux_defconfig</code> (<code>1.38</code> for <code>-legendary-v1.38</code>) builds both and publishes them as a release with install instructions:
 <pre>git tag 1.38
 git push origin 1.38</pre>
-To build the same files locally on Linux or WSL (Debian/Ubuntu need <code>lib32z1 libc6-i386 lib32stdc++6</code> for the 2012 Linaro toolchain):
+The same scripts build locally on Debian or Ubuntu (or WSL); the 2012 Linaro toolchain needs <code>lib32z1 libc6-i386 lib32stdc++6</code>.  The kernel alone:
 <pre>bash .github/scripts/build-kernel.sh out</pre>
-The script fetches pinned commits of the OrangePiRDA kernel and toolchain, applies <code>OrangePiRDA/kernel</code> on top, builds with <code>i96_linux_defconfig</code> and writes <code>zImage</code>, <code>modules-&lt;release&gt;.tar.gz</code>, <code>config-&lt;release&gt;</code> and <code>SHA256SUMS</code> to <code>out</code>.<br>
+It fetches pinned commits of the OrangePiRDA kernel and toolchain, applies <code>OrangePiRDA/kernel</code> on top, builds with <code>i96_linux_defconfig</code> and writes <code>zImage</code>, <code>modules-&lt;release&gt;.tar.gz</code>, <code>config-&lt;release&gt;</code> and <code>SHA256SUMS</code> to <code>out</code>.<br>
+<br>
+The full image (needs root and additionally <code>qemu-user-static binfmt-support debootstrap libarchive-tools</code>):
+<pre>sudo bash .github/scripts/build-image.sh out</pre>
+It runs OrangePi_Build's "Build Release Image" steps for the i96 with Debian Bullseye server on pinned OrangePiRDA sources with this repository's files on top, and adds <code>Legendary_OrangePi_i96_debian_bullseye_server_v&lt;version&gt;.tar.xz</code> to the kernel files.<br>
 <br>
 
 <h2>Version History</h2>
 <ol>
-  <li>October 26th 2026 - V1.38 - Add SR9700 / QF9700 USB Ethernet driver, fix USB port when a device is plugged in at boot, build kernel releases with GitHub Actions, switch Debian 11 to Freexian's Extended LTS repository</li>
+  <li>October 26th 2026 - V1.38 - Add SR9700 / QF9700 USB Ethernet driver, fix USB port when a device is plugged in at boot, build release images and kernels with GitHub Actions, switch Debian 11 to Freexian's Extended LTS repository</li>
   <li>March 22nd 2023 - V1.37 - Update packages, add fixed version of serial adapter driver (thanks Nyanna, <a href="https://github.com/TheRemote/Legendary-OrangePi-i96/pull/6">PR #6</a>)</li>
   <li>October 24th 2022 - V1.36 - Fix USB audio kernel parameter, add more kernel parameters required by Docker</li>
   <li>October 23rd 2022 - V1.35 - Enable thin provisioning and bridge kernel modules</li>
