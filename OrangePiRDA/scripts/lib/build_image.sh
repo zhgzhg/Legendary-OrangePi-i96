@@ -5,7 +5,12 @@ build_rk_image() {
 }
 
 build_rda_image() {
-	VER="v1.37"
+	# The image version is the kernel's CONFIG_LOCALVERSION suffix (-legendary-vX.Y)
+	VER=$(sed -n 's/^CONFIG_LOCALVERSION="-legendary-\([^"]*\)".*/\1/p' "${LINUX}/arch/arm/configs/${BOARD}_linux_defconfig")
+	if [ -z "$VER" ]; then
+		echo "Cannot read the version from ${BOARD}_linux_defconfig"
+		exit 2
+	fi
 	IMAGENAME="Legendary_OrangePi_${BOARD}_${OS}_${DISTRO}_${IMAGETYPE}_${VER}"
 	IMAGE="${BUILD}/images/$IMAGENAME.img"
 

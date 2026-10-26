@@ -1,0 +1,129 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths: ['OrangePiRDA/**', '.github/**']
+    tags: ['[0-9]+.[0-9]+']
+  pull_request:
+    paths: ['OrangePiRDA/**', '.github/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the 32-bit runtime of the Linaro 2012.02 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lib32z1 libc6-i386 lib32stdc++6
+
+      - name: Cache kernel and toolchain sources
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/OrangePiRDA_kernel
+            build/toolchain
+          key: sources-${{ hashFiles('.github/scripts/build-kernel.sh') }}
+
+      - name: Build zImage and modules
+        run: bash .github/scripts/build-kernel.sh out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kernel
+          path: out/
+          if-no-files-found: error
+
+  # Installing the packages under qemu takes long, so the image is only built
+  # for releases and when the workflow is started by hand
+  image:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lib32z1 libc6-i386 lib32stdc++6 \
+            qemu-user-static binfmt-support debootstrap libarchive-tools
+
+      - name: Cache kernel and toolchain sources
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/OrangePiRDA_kernel
+            build/toolchain
+          key: sources-${{ hashFiles('.github/scripts/build-kernel.sh') }}
+
+      - name: Restore U-Boot, external files and the debootstrap base
+        id: image-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            build/OrangePiRDA_uboot
+            build/OrangePiRDA_external
+            build/cache
+          key: image-${{ hashFiles('.github/scripts/build-image.sh', 'OrangePiRDA/scripts/lib/distributions.sh') }}
+
+      - name: Build the image
+        run: sudo bash .github/scripts/build-image.sh out
+
+      # Saved even when a later step failed, so a retry skips debootstrap
+      - name: Save U-Boot, external files and the debootstrap base
+        if: always() && steps.image-cache.outputs.cache-hit != 'true' && hashFiles('build/cache/*') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            build/OrangePiRDA_uboot
+            build/OrangePiRDA_external
+            build/cache
+          key: ${{ steps.image-cache.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: image
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+
+  # Push a tag matching CONFIG_LOCALVERSION, e.g. 1.38 for -legendary-v1.38
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [kernel, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: image
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          release=$(basename out/modules-*.tar.gz .tar.gz)
+          release=${release#modules-}
+          if [[ $release != *-legendary-v$TAG ]]; then
+            echo "::error::Tag $TAG does not match kernel release $release; update CONFIG_LOCALVERSION in i96_linux_defconfig"
+            exit 1
+          fi
+          image=$(basename out/*.tar.xz)
+          sed -e "s|@RELEASE@|$release|g" -e "s|@REPO@|$GITHUB_REPOSITORY|g" \
+              -e "s|@TAG@|$TAG|g" -e "s|@IMAGE@|$image|g" \
+              -e "s|@IMG@|${image%.tar.xz}.img|g" \
+              .github/release-notes.md > notes.md
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" \
+              --title "Debian Bullseye Image v$TAG" --notes-file notes.md

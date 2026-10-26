@@ -638,7 +638,7 @@ usermod -a -G bluetooth $DEBUSER
 usermod -a -G netdev $DEBUSER
 usermod -a -G dialout $DEBUSER
 apt-get clean
-ntpd -gq
+timeout 120 ntpd -gq
 EOF
 	chmod +x "$DEST/second-phase"
 	do_chroot /second-phase
