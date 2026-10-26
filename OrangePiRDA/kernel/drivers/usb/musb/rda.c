@@ -126,6 +126,24 @@ static const struct musb_platform_ops rda_ops = {
 	.set_vbus	= rda_musb_set_vbus,
 };
 
+/*
+ * A bus-powered device that is already plugged in when VBUS is switched on
+ * can take ~200 ms to bring VBUS above VBusValid. Starting the session before
+ * that ends in VBUS_ERROR, and after three retries the port is shut down.
+ */
+void musb_rda_wait_vbus_valid(struct musb *musb)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
+
+	while ((musb_readb(musb->mregs, MUSB_DEVCTL) & MUSB_DEVCTL_VBUS)
+			!= MUSB_DEVCTL_VBUS) {
+		if (time_after(jiffies, timeout)) {
+			dev_warn(musb->controller, "VBUS not valid after 1 s\n");
+			return;
+		}
+		msleep(10);
+	}
+}
 
 void rda_start_host(struct usb_bus *host)
 {
@@ -142,7 +160,7 @@ void rda_start_host(struct usb_bus *host)
 	musb = hcd_to_musb(hcd);
 
 	musb_platform_set_vbus(musb, 1);
-	msleep(1);
+	musb_rda_wait_vbus_valid(musb);
 
 	regs = musb->mregs;
 	otg = musb->xceiv->otg;
