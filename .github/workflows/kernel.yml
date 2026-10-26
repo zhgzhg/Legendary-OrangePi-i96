@@ -1,0 +1,72 @@
+name: Kernel
+
+on:
+  push:
+    branches: [main]
+    paths: ['OrangePiRDA/kernel/**', '.github/**']
+    tags: ['[0-9]+.[0-9]+']
+  pull_request:
+    paths: ['OrangePiRDA/kernel/**', '.github/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the 32-bit runtime of the Linaro 2012.02 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lib32z1 libc6-i386 lib32stdc++6
+
+      - name: Cache kernel and toolchain sources
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/OrangePiRDA_kernel
+            build/toolchain
+          key: sources-${{ hashFiles('.github/scripts/build-kernel.sh') }}
+
+      - name: Build zImage and modules
+        run: bash .github/scripts/build-kernel.sh out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kernel
+          path: out/
+          if-no-files-found: error
+
+  # Push a tag matching CONFIG_LOCALVERSION, e.g. 1.38 for -legendary-v1.38
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: kernel
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          release=$(basename out/modules-*.tar.gz .tar.gz)
+          release=${release#modules-}
+          if [[ $release != *-legendary-v$TAG ]]; then
+            echo "::error::Tag $TAG does not match kernel release $release; update CONFIG_LOCALVERSION in i96_linux_defconfig"
+            exit 1
+          fi
+          sed -e "s|@RELEASE@|$release|g" -e "s|@REPO@|$GITHUB_REPOSITORY|g" \
+              -e "s|@TAG@|$TAG|g" .github/kernel-release-notes.md > notes.md
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" \
+              --title "Kernel $release" --notes-file notes.md
