@@ -3,6 +3,8 @@ An image for the Orange Pi i96 made from fixes around the internet as well as a 
 <br>
 <strong>You do not have to build this yourself.</strong>  Images are available <a href="https://github.com/TheRemote/Legendary-OrangePi-i96/releases">here in the releases section</a>.<br>
 <br>
+Kernel releases (zImage and modules) that add the SR9700 / QF9700 USB Ethernet driver and the USB port fix are available <a href="../../releases">in this repository's releases section</a>.  They install on top of an existing image, see Kernel Releases below.<br>
+<br>
 My blog post that birthed this image is located <a href="https://jamesachambers.com/orange-pi-i96-getting-started-guide/">here on jamesachambers.com</a>.<br>
 <br>
 <h2>Fixes</h2>
@@ -25,6 +27,9 @@ My blog post that birthed this image is located <a href="https://jamesachambers.
   <li>Fixed GPIO permissions errors on startup</li>
   <li>Fixed low entropy (random numb er) issues by installing haveged service</li>
   <li>Fixed orangepi user missing group membership for audio, bluetooth, netdev, gpio</li>
+  <li>Adds support for SR9700 / QF9700 USB 1.1 Ethernet adapters, including the 0fe6:9702 variant with a built-in driver CD (sr9700 module)</li>
+  <li>Fixed USB port shutting down (VBUS_ERROR in dmesg) when a device is already plugged in at boot: the kernel now waits up to 1 s for the port's 5V supply (VBUS) to come up, which takes ~200 ms with a device attached, instead of 1-10 ms</li>
+  <li>Switched APT to Freexian's Extended LTS repository, as Debian's own support for Debian 11 ended on 31 August 2026 (see Debian 11 Extended LTS below for existing installs)</li>
 </ol>
 
 <h2>First Startup Instructions</h2>
@@ -47,6 +52,19 @@ Now try starting the Docker service.  If it still won't start then clear everyth
 sudo systemctl restart docker</pre>
 This will remove all of Docker's existing cache and regenerate it.  It should start but it will be slow the first startup since it will rebuild the cache we just cleared.
 
+<h2>Debian 11 Extended LTS</h2>
+Debian's own support for Debian 11 (bullseye) ended on 31 August 2026, and its packages are being moved off the Debian mirrors to archive.debian.org.  Upgrading to a newer Debian is not an option: from Debian 12 on, systemd needs Linux 3.15 or newer and the i96 kernel is 3.10.<br>
+<br>
+Images built from this repository use Freexian's <a href="https://www.freexian.com/lts/extended/">Extended LTS</a> repository instead.  It carries the full Debian 11 archive plus security updates until June 2031, for the base system and the packages used by Freexian's paying customers.  It is not an official Debian service.<br>
+<br>
+To switch an existing image, including the images linked at the top:
+<pre>wget https://deb.freexian.com/extended-lts/pool/main/f/freexian-archive-keyring/freexian-archive-keyring_2022.06.08_all.deb
+sudo dpkg -i freexian-archive-keyring_2022.06.08_all.deb
+echo "deb http://deb.freexian.com/extended-lts bullseye main contrib non-free" | sudo tee /etc/apt/sources.list.d/extended-lts.list
+sudo sed -i 's/^deb /#deb /' /etc/apt/sources.list
+sudo apt update && sudo apt upgrade</pre>
+The last <code>sed</code> disables the Debian entries, which will stop working once Debian removes Debian 11 from its mirrors.
+
 <h2>Build Instructions</h2>
 You should first clone the OrangePi_Build repository:<br>
 <pre>git clone https://github.com/orangepi-xunlong/OrangePi_Build.git --depth=1
@@ -56,14 +74,25 @@ Choose the "Orange Pi i96" option which will create the "OrangePiRDA" folder.<br
 <br>
 The files in this repository are meant to replace the stock OrangePiRDA ones that are generated (specifically in the scripts folder).  You simply copy them over the top of your generated folder like this:<br>
 <pre>cd ..
-git clone https://github.com/TheRemote/Legendary-OrangePi-i96.git
+git clone https://github.com/zhgzhg/Legendary-OrangePi-i96.git
 cp -R Legendary-OrangePi-i96/OrangePiRDA/* OrangePiRDA/</pre>
 You may now build the image the same way I did!<br>
+Debian images are bootstrapped from Freexian's Extended LTS repository (see Debian 11 Extended LTS above), so the repository server option only applies to Ubuntu.<br>
 Ubuntu is not building correctly yet.<br>
+<br>
+
+<h2>Kernel Releases</h2>
+GitHub Actions (<code>.github/workflows/kernel.yml</code>) builds the kernel on every change to <code>OrangePiRDA/kernel</code>. Pushing a tag that matches <code>CONFIG_LOCALVERSION</code> in <code>i96_linux_defconfig</code> (<code>1.38</code> for <code>-legendary-v1.38</code>) publishes the build as a release with instructions for installing it on a running board:
+<pre>git tag 1.38
+git push origin 1.38</pre>
+To build the same files locally on Linux or WSL (Debian/Ubuntu need <code>lib32z1 libc6-i386 lib32stdc++6</code> for the 2012 Linaro toolchain):
+<pre>bash .github/scripts/build-kernel.sh out</pre>
+The script fetches pinned commits of the OrangePiRDA kernel and toolchain, applies <code>OrangePiRDA/kernel</code> on top, builds with <code>i96_linux_defconfig</code> and writes <code>zImage</code>, <code>modules-&lt;release&gt;.tar.gz</code>, <code>config-&lt;release&gt;</code> and <code>SHA256SUMS</code> to <code>out</code>.<br>
 <br>
 
 <h2>Version History</h2>
 <ol>
+  <li>October 26th 2026 - V1.38 - Add SR9700 / QF9700 USB Ethernet driver, fix USB port when a device is plugged in at boot, build kernel releases with GitHub Actions, switch Debian 11 to Freexian's Extended LTS repository</li>
   <li>March 22nd 2023 - V1.37 - Update packages, add fixed version of serial adapter driver (thanks Nyanna, <a href="https://github.com/TheRemote/Legendary-OrangePi-i96/pull/6">PR #6</a>)</li>
   <li>October 24th 2022 - V1.36 - Fix USB audio kernel parameter, add more kernel parameters required by Docker</li>
   <li>October 23rd 2022 - V1.35 - Enable thin provisioning and bridge kernel modules</li>
@@ -103,6 +132,9 @@ Ubuntu is not building correctly yet.<br>
   <li>August 24th 2022 - V1.1 - Added sound fix and UART fix from official OrangePi repository pull requests</li>
   <li>August 23rd 2022 - V1.0 - Initial Release</li>
 </ol>
+<h2>License</h2>
+The files under <code>OrangePiRDA/kernel</code> and <code>OrangePiRDA/uboot</code> are modified copies of files from the Orange Pi Linux kernel and U-Boot source trees (<a href="https://github.com/orangepi-xunlong/OrangePiRDA_kernel">OrangePiRDA_kernel</a>, <a href="https://github.com/orangepi-xunlong/OrangePiRDA_uboot">OrangePiRDA_uboot</a>) and stay under those projects' GPL licenses (GPL-2.0 for the Linux kernel).  The MIT license in <code>LICENSE</code> covers the rest of this repository.
+
 <h2>Credits</h2>
 The drama surrounding this board is ridiculous.  Is it a great board?  Not really.  It also <a href="https://amzn.to/3QaYDeY">costs like $7 on Amazon</a>.  Is it a good board for $7?  Yes it is, especially in 2022 when Pis are routinely over $100.<br><br>
 This board honestly isn't more broken than any other boards were at release.  It just never got support and it was almost right from the start.  It never received support from Armbian and Orange Pi has never supported it either (I mean most of the fixes in this were submitted to their official repository years ago with no response).  There are much more popular and widely used boards with much more serious hardware defects that are supported by both Armbian and Orange Pi (as they're well aware).<br><br> 
@@ -110,6 +142,7 @@ It's hard to say why everyone's jimmies were so rustled but from what I can tell
 The lack of support is real though and has real consequences.  What hope is there then?  The community basically.  This image is just a compilation of fixes from people who dreamed of something better for the board and submitted PRs or fixes around the internet as well as patching Orange Pi's imaging tool to produce images that aren't literally 5 years outdated (although the kernel still is).<br><br>
 Is it enough?  You'll have to judge for yourself if it's enough but it is enough to make this a decent headless Bullseye board with one working high speed USB 2.0 port.  The original ones really weren't which is why this was born.<br><br>
 <br>
+<a href="https://github.com/TheRemote/Legendary-OrangePi-i96">The original Legendary-OrangePi-i96 repository</a> over which this one improves.<br>
 <a href="https://forum.armbian.com/topic/3232-orange-pi-2g-iot/page/6/">Credit to Gabor Hidvegi for the patch itself</a> as I found his patch (which wasn't as effective for the 2G version as he would have liked due to the modem initialization dropping the speed) to be working as-is for the regular i96 without the 2G modem present.<br>
 <a href="https://github.com/orangepi-xunlong/OrangePiRDA_kernel/pull/2">Credit to GMMan</a> for the pull request on the official repository to fix sound playback kernel parameter issues<br>
 <a href="https://github.com/orangepi-xunlong/OrangePiRDA_kernel/pull/3">Credit to GMMan again</a> for the pull request on the official repository to fix UART serial issues fixing copy/pasting<br>
@@ -121,3 +154,5 @@ Is it enough?  You'll have to judge for yourself if it's enough but it is enough
 <a href="https://github.com/MehdiZAABAR/WiringPi">Credit to MZA</a> for fixing the WiringPi library to work with the i96 as well as fixes to the spidev interface<br>
 <a href="https://github.com/well0nez/RDA5991g_patchram">Credit to Marco</a> for fixing the Bluetooth patchram utility to work with the i96 as well as fixing the Bluetooth MAC address (PR #4)<br>
 <a href="https://github.com/Farnsworth9qc/OPi.GPIO">Credit to Michael</a> for adding i96 support to OPi.GPIO library.  Also see his <a href="https://github.com/Farnsworth9qc/e-Paper">Waveshare e-paper display fork</a> for getting a Waveshare e-ink screen working with the i96<br>
+Credit to Liu Junliang for the sr9700 driver in the Linux kernel, backported here from Linux 7.3<br>
+<a href="https://github.com/torvalds/linux/commit/bf4172bd870c3a34d3065cbb39192c22cbd7b18d">Credit to Ethan Nelson-Moore</a> for the Linux support of SR9700 adapters with a virtual driver CD (0fe6:9702)<br>
