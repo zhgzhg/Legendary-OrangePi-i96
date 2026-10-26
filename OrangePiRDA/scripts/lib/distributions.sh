@@ -137,13 +137,15 @@ deboostrap_rootfs() {
 	cd $TEMP && pwd
 
 	# this is updated very seldom, so is ok to hardcode
-	debian_archive_keyring_deb="${SOURCES}/pool/main/d/debian-archive-keyring/debian-archive-keyring_2021.1.1_all.deb"
-	wget -O keyring.deb "$debian_archive_keyring_deb"
+	# (the package is "required" in the repository, so debootstrap also
+	# installs it into the rootfs and apt keeps the key up to date)
+	freexian_archive_keyring_deb="${SOURCES}/pool/main/f/freexian-archive-keyring/freexian-archive-keyring_2022.06.08_all.deb"
+	wget -O keyring.deb "$freexian_archive_keyring_deb"
 	ar -x keyring.deb && rm -f control.tar.gz debian-binary && rm -f keyring.deb
 	DATA=$(ls data.tar.*) && compress=${DATA#data.tar.}
 
-	KR=debian-archive-keyring.gpg
-	bsdtar --include ./usr/share/keyrings/$KR --strip-components 4 -xvf "$DATA"
+	KR=freexian-archive-extended-lts.gpg
+	bsdtar --include ./etc/apt/trusted.gpg.d/$KR --strip-components 4 -xvf "$DATA"
 	rm -f "$DATA"
 
 	apt-get -y install debootstrap qemu-user-static
@@ -467,18 +469,15 @@ EOF
 
 add_debian_apt_sources() {
 	local release="$1"
-	local aptsrcfile="$DEST/etc/apt/sources.list"
-	cat >"$aptsrcfile" <<EOF
+	# The Extended LTS suite already includes the updates and security
+	# fixes, so there are no separate -updates / -security entries.
+	# Freexian recommends keeping sources.list free for local use.
+	cat >"$DEST/etc/apt/sources.list" <<EOF
+# ${release} is served by Freexian Extended LTS, see sources.list.d/extended-lts.list
+EOF
+	cat >"$DEST/etc/apt/sources.list.d/extended-lts.list" <<EOF
 deb ${SOURCES} ${release} main contrib non-free
 #deb-src ${SOURCES} ${release} main contrib non-free
-EOF
-	# No separate security or updates repo for unstable/sid
-	[ "$release" = "sid" ] || cat >>"$aptsrcfile" <<EOF
-deb ${SOURCES} ${release}-updates main contrib non-free
-#deb-src ${SOURCES} ${release}-updates main contrib non-free
-
-deb http://security.debian.org/ ${release}-security main contrib non-free
-#deb-src http://security.debian.org/ ${release}-security main contrib non-free
 EOF
 }
 
@@ -553,22 +552,14 @@ prepare_env() {
 		esac
 		;;
 	stretch | buster | bullseye)
-		ROOTFS="${DISTRO}-base-${ROOTFS_ARCH}.tar.gz"
+		# Debian's (LTS) support for these releases has ended and they are
+		# being moved off the Debian mirrors. Freexian's Extended LTS
+		# repository carries the full archive plus its security updates.
+		# The "-elts" name keeps rootfs tarballs cached from Debian mirrors,
+		# which lack the Freexian key, from being reused.
+		ROOTFS="${DISTRO}-elts-base-${ROOTFS_ARCH}.tar.gz"
 		METHOD="debootstrap"
-		case $SOURCES in
-		"CDN")
-			SOURCES="http://httpredir.debian.org/debian"
-			;;
-		"OFCL")
-			SOURCES="http://ftp.debian.org/debian"
-			;;
-		"CN")
-			SOURCES="http://ftp2.cn.debian.org/debian"
-			;;
-		*)
-			SOURCES="http://httpredir.debian.org/debian"
-			;;
-		esac
+		SOURCES="http://deb.freexian.com/extended-lts"
 		;;
 	*)
 		echo "Unknown distribution: $DISTRO"
