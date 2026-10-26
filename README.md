@@ -5,7 +5,7 @@ An image for the Orange Pi i96 made from fixes around the internet as well as a 
 <br>
 Kernel releases (zImage and modules) that add the SR9700 / QF9700 USB Ethernet driver and the USB port fix are available <a href="../../releases">in this repository's releases section</a>.  They install on top of an existing image, see Kernel Releases below.<br>
 <br>
-My blog post that birthed this image is located <a href="https://jamesachambers.com/orange-pi-i96-getting-started-guide/">here on jamesachambers.com</a>.<br>
+The original author's blog post that birthed this image is located at <a href="https://jamesachambers.com/orange-pi-i96-getting-started-guide/">https://jamesachambers.com/orange-pi-i96-getting-started-guide/</a>.<br>
 <br>
 <h2>Fixes</h2>
 <ol>
