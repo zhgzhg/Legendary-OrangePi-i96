@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 17:14:06 +0200
+Subject: [PATCH] serial: rda: make the speed and the flow control work
+
+With a real clock behind a port several things were wrong:
+
+- The clock was changed with the port's spinlock held, but that may sleep.
+- The clock was set to 8 times the baud rate. The UART divides by 4.
+- The clock was never enabled.
+- CMD_CLR reads back what is set in CMD_SET, so changing any setting for a
+  second time cleared RTS, and the other side stopped sending. Leave RTS to
+  set_mctrl().
+- The transmitter was reported as empty as soon as there was room for one
+  character, so a change of speed cut off the end of the data.
+- After one receive error, every further character was marked as bad.
+---
+ drivers/tty/serial/rda-uart.c | 52 ++++++++++++++++++++---------------
+ 1 file changed, 30 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/tty/serial/rda-uart.c b/drivers/tty/serial/rda-uart.c
+index 3f6e252..a3c6719 100644
+--- a/drivers/tty/serial/rda-uart.c
++++ b/drivers/tty/serial/rda-uart.c
+@@ -7,6 +7,7 @@
+  * Copyright (c) 2018 Manivannan Sadhasivam
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/console.h>
+ #include <linux/delay.h>
+@@ -111,6 +112,9 @@
+ 
+ #define RDA_UART_TX_FIFO_SIZE	16
+ 
++/* The baud rate is the clock divided by this */
++#define RDA_UART_CLK_DIV	4
++
+ static struct uart_driver rda_uart_driver;
+ 
+ struct rda_uart_port {
+@@ -142,7 +146,9 @@ static unsigned int rda_uart_tx_empty(struct uart_port *port)
+ 	uart_port_lock_irqsave(port, &flags);
+ 
+ 	val = rda_uart_read(port, RDA_UART_STATUS);
+-	ret = (val & RDA_UART_TX_FIFO_MASK) ? TIOCSER_TEMT : 0;
++	/* The field counts the free places, and the last byte is still on the wire */
++	ret = (FIELD_GET(RDA_UART_TX_FIFO_MASK, val) == RDA_UART_TX_FIFO_SIZE &&
++	       !(val & RDA_UART_TX_ACTIVE)) ? TIOCSER_TEMT : 0;
+ 
+ 	uart_port_unlock_irqrestore(port, flags);
+ 
+@@ -173,8 +179,7 @@ static void rda_uart_set_mctrl(struct uart_port *port, unsigned int mctrl)
+ 		rda_uart_write(port, (val | RDA_UART_RTS), RDA_UART_CMD_SET);
+ 	} else {
+ 		/* Clear RTS to stop to receive. */
+-		val = rda_uart_read(port, RDA_UART_CMD_CLR);
+-		rda_uart_write(port, (val | RDA_UART_RTS), RDA_UART_CMD_CLR);
++		rda_uart_write(port, RDA_UART_RTS, RDA_UART_CMD_CLR);
+ 	}
+ 
+ 	val = rda_uart_read(port, RDA_UART_CTRL);
+@@ -233,7 +238,7 @@ static void rda_uart_start_tx(struct uart_port *port)
+ static void rda_uart_change_baudrate(struct rda_uart_port *rda_port,
+ 				     unsigned long baud)
+ {
+-	clk_set_rate(rda_port->clk, baud * 8);
++	clk_set_rate(rda_port->clk, baud * RDA_UART_CLK_DIV);
+ }
+ 
+ static void rda_uart_set_termios(struct uart_port *port,
+@@ -242,18 +247,18 @@ static void rda_uart_set_termios(struct uart_port *port,
+ {
+ 	struct rda_uart_port *rda_port = to_rda_uart_port(port);
+ 	unsigned long flags;
+-	unsigned int ctrl, cmd_set, cmd_clr, triggers;
++	unsigned int ctrl, triggers;
+ 	unsigned int baud;
+ 	u32 irq_mask;
+ 
+-	uart_port_lock_irqsave(port, &flags);
+-
+-	baud = uart_get_baud_rate(port, termios, old, 9600, port->uartclk / 4);
++	baud = uart_get_baud_rate(port, termios, old, 9600,
++				  port->uartclk / RDA_UART_CLK_DIV);
++	/* May sleep */
+ 	rda_uart_change_baudrate(rda_port, baud);
+ 
++	uart_port_lock_irqsave(port, &flags);
++
+ 	ctrl = rda_uart_read(port, RDA_UART_CTRL);
+-	cmd_set = rda_uart_read(port, RDA_UART_CMD_SET);
+-	cmd_clr = rda_uart_read(port, RDA_UART_CMD_CLR);
+ 
+ 	switch (termios->c_cflag & CSIZE) {
+ 	case CS5:
+@@ -295,14 +300,14 @@ static void rda_uart_set_termios(struct uart_port *port,
+ 		ctrl &= ~RDA_UART_PARITY_EN;
+ 	}
+ 
+-	/* Hardware handshake (RTS/CTS) */
+-	if (termios->c_cflag & CRTSCTS) {
+-		ctrl   |= RDA_UART_FLOW_CNT_EN;
+-		cmd_set |= RDA_UART_RTS;
+-	} else {
+-		ctrl   &= ~RDA_UART_FLOW_CNT_EN;
+-		cmd_clr |= RDA_UART_RTS;
+-	}
++	/*
++	 * Hardware handshake (RTS/CTS). RTS itself is left as set_mctrl() has
++	 * set it: while it is off, nothing is received.
++	 */
++	if (termios->c_cflag & CRTSCTS)
++		ctrl |= RDA_UART_FLOW_CNT_EN;
++	else
++		ctrl &= ~RDA_UART_FLOW_CNT_EN;
+ 
+ 	ctrl |= RDA_UART_ENABLE;
+ 	ctrl &= ~RDA_UART_DMA_EN;
+@@ -313,8 +318,6 @@ static void rda_uart_set_termios(struct uart_port *port,
+ 
+ 	rda_uart_write(port, triggers, RDA_UART_IRQ_TRIGGERS);
+ 	rda_uart_write(port, ctrl, RDA_UART_CTRL);
+-	rda_uart_write(port, cmd_set, RDA_UART_CMD_SET);
+-	rda_uart_write(port, cmd_clr, RDA_UART_CMD_CLR);
+ 
+ 	rda_uart_write(port, irq_mask, RDA_UART_IRQ_MASK);
+ 
+@@ -385,6 +388,10 @@ static void rda_uart_receive_chars(struct uart_port *port)
+ 			flag = TTY_OVERRUN;
+ 		}
+ 
++		/* The error bits stay set until the register is written */
++		if (flag != TTY_NORMAL)
++			rda_uart_write(port, 0, RDA_UART_STATUS);
++
+ 		val = rda_uart_read(port, RDA_UART_RXTX_BUFFER);
+ 		val &= 0xff;
+ 
+@@ -741,7 +748,7 @@ static int rda_uart_probe(struct platform_device *pdev)
+ 	if (!rda_port)
+ 		return -ENOMEM;
+ 
+-	rda_port->clk = devm_clk_get(&pdev->dev, NULL);
++	rda_port->clk = devm_clk_get_enabled(&pdev->dev, NULL);
+ 	if (IS_ERR(rda_port->clk)) {
+ 		dev_err(&pdev->dev, "could not get clk\n");
+ 		return PTR_ERR(rda_port->clk);
+@@ -754,7 +761,8 @@ static int rda_uart_probe(struct platform_device *pdev)
+ 	rda_port->port.iotype = UPIO_MEM;
+ 	rda_port->port.mapbase = res_mem->start;
+ 	rda_port->port.irq = irq;
+-	rda_port->port.uartclk = clk_get_rate(rda_port->clk);
++	/* The highest rate, it limits the speeds offered */
++	rda_port->port.uartclk = clk_round_rate(rda_port->clk, ULONG_MAX);
+ 	if (rda_port->port.uartclk == 0) {
+ 		dev_err(&pdev->dev, "clock rate is zero\n");
+ 		return -EINVAL;

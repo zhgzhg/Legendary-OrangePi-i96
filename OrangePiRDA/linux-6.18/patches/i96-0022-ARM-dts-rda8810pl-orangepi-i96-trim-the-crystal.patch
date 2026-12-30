@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 18:40:51 +0200
+Subject: [PATCH] ARM: dts: rda8810pl-orangepi-i96: trim the crystal
+
+The clock of the board measured runs 54 ppm slow without this. WiFi and
+Bluetooth allow 20 ppm, and their chip has no crystal of its own. With the
+highest trim it is 4 ppm slow.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index c11a4ce..6752e09 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -135,6 +135,15 @@ &mdsys {
+ 	status = "okay";
+ };
+ 
++/*
++ * There is no calibration data on a start from an SD card. The clock of the
++ * board measured runs 54 ppm slow without a trim, and 4 ppm slow with 127.
++ */
++&crystal {
++	rda,trim = <127>;
++	status = "okay";
++};
++
+ /* Bus 0: hosts the RDA599x WiFi/BT combo control interface. */
+ &i2c1 {
+ 	status = "okay";

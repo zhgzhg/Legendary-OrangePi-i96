@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 20:08:40 +0200
+Subject: [PATCH] wifi: rdawlan: stop searching for networks every 30 seconds
+
+NetworkManager lets wpa_supplicant look for a better access point every
+30 seconds while the signal is weaker than -70 dBm, and once a day
+otherwise. Each search stops WiFi for 1.5 seconds. With this driver it
+never ended, also with a strong signal, for two reasons:
+
+- Right after connecting the firmware reports -100 dBm, because it has not
+  measured the signal yet. Report the value from the last scan then.
+- The driver accepted the request to watch the signal, but did nothing.
+  Look at it every 5 seconds and report when it crosses the limit.
+---
+ .../rdaw80211/rdawlan/wland_cfg80211.c        | 74 ++++++++++++++++++-
+ .../rdaw80211/rdawlan/wland_cfg80211.h        |  7 ++
+ .../wireless/rdaw80211/rdawlan/wland_linux.c  |  5 ++
+ 3 files changed, 85 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+index cbb6d79..a9ba011 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+@@ -2142,6 +2142,31 @@ static s32 wland_cfg80211_config_default_mgmt_key(struct wiphy *wiphy,
+ 	return -EOPNOTSUPP;
+ }
+ 
++/*
++ * Signal strength of the access point in dBm. The firmware reports -100 dBm
++ * until it has measured one after connecting; take the last scan's value then.
++ */
++static int wland_get_signal(struct wiphy *wiphy, struct net_device *ndev,
++	s16 *signal)
++{
++	struct wland_cfg80211_profile *profile = ndev_to_prof(ndev);
++	struct cfg80211_bss *bss;
++	int err;
++
++	err = wland_dev_get_rssi(ndev, signal);
++	if (err < 0 || *signal > -100)
++		return err;
++
++	bss = cfg80211_get_bss(wiphy, NULL, profile->bssid, NULL, 0,
++		IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
++	if (bss) {
++		*signal = MBM_TO_DBM(bss->signal);
++		cfg80211_put_bss(wiphy, bss);
++	}
++
++	return 0;
++}
++
+ static s32 wland_cfg80211_get_station(struct wiphy *wiphy, struct net_device *ndev,
+ 	const u8 *mac, struct station_info *sinfo)
+ {
+@@ -2227,7 +2252,7 @@ static s32 wland_cfg80211_get_station(struct wiphy *wiphy, struct net_device *nd
+ 			wl_delete_dirty_rssi_cache(&g_rssi_cache_ctrl);
+ 			wl_reset_rssi_cache(&g_rssi_cache_ctrl);
+ #else
+-			err = wland_dev_get_rssi(ndev, &scb_val.val);
++			err = wland_get_signal(wiphy, ndev, &scb_val.val);
+ #endif
+ 			if (err < 0) {
+ 				WLAND_ERR("Could not get rssi (%d)\n", err);
+@@ -5094,6 +5119,39 @@ static s32 wland_cfg80211_set_channel(struct wiphy *wiphy,
+ }
+ #endif
+ 
++/*
++ * The firmware cannot tell when the signal gets weak or strong again, so look
++ * every few seconds. wpa_supplicant uses this to search for a better access
++ * point only while the signal is weak: each search stops WiFi for 1.5 s.
++ */
++static void wland_cqm_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct wland_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
++	struct net_device *ndev = cfg->cqm_ndev;
++	struct wland_if *ifp = netdev_priv(ndev);
++	int event = cfg->cqm_last;
++	s16 signal;
++
++	if (!test_bit(VIF_STATUS_CONNECTED, &ifp->vif->sme_state))
++		return;
++
++	if (wland_get_signal(wiphy, ndev, &signal) >= 0) {
++		s32 hyst = event < 0 ? 0 : cfg->cqm_hyst;
++
++		if (signal < cfg->cqm_thold - hyst)
++			event = NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW;
++		else if (signal > cfg->cqm_thold + hyst || event < 0)
++			event = NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH;
++
++		if (event != cfg->cqm_last) {
++			cfg->cqm_last = event;
++			cfg80211_cqm_rssi_notify(ndev, event, signal, GFP_KERNEL);
++		}
++	}
++
++	wiphy_delayed_work_queue(wiphy, &cfg->cqm_work, 5 * HZ);
++}
++
+ /*
+ *  @brief 	    wland_cfg80211_set_cqm_rssi_config
+ *  @details 	Configure connection quality monitor RSSI threshold.
+@@ -5106,7 +5164,20 @@ static s32 wland_cfg80211_set_channel(struct wiphy *wiphy,
+ static s32 wland_cfg80211_set_cqm_rssi_config(struct wiphy *wiphy,
+ 	struct net_device *dev, s32 rssi_thold, u32 rssi_hyst)
+ {
++	struct wland_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
++
+ 	WLAND_DBG(CFG80211, TRACE, "Setting CQM RSSI Function\n");
++
++	cfg->cqm_ndev = dev;
++	cfg->cqm_thold = rssi_thold;
++	cfg->cqm_hyst = rssi_hyst;
++	cfg->cqm_last = -1;
++
++	if (rssi_thold)
++		wiphy_delayed_work_queue(wiphy, &cfg->cqm_work, HZ);
++	else
++		wiphy_delayed_work_cancel(wiphy, &cfg->cqm_work);
++
+ 	return 0;
+ }
+ 
+@@ -6654,6 +6725,7 @@ struct wland_cfg80211_info *cfg80211_attach(struct wland_private *drvr,
+ 	timer_setup(&cfg->scan_timeout, wland_scan_timeout, 0);
+ 
+ 	INIT_WORK(&cfg->scan_report_work, wland_cfg80211_scan_report_worker);
++	wiphy_delayed_work_init(&cfg->cqm_work, wland_cqm_work);
+ 
+ 	err = wland_init_connect_info(cfg);
+ 	if (err < 0) {
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.h
+index 1d7f802..d65d8ab 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.h
+@@ -445,6 +445,13 @@ struct wland_cfg80211_info {
+ 	struct wland_scan_results scan_results;
+ 	struct mutex scan_result_lock;
+ 	struct list_head scan_result_list;
++
++	/* Watches the signal strength for user space; see wland_cqm_work() */
++	struct wiphy_delayed_work cqm_work;
++	struct net_device *cqm_ndev;
++	s32 cqm_thold;
++	s32 cqm_hyst;
++	int cqm_last;
+ };
+ 
+ /*
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+index c1ab39c..682c88a 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+@@ -616,6 +616,11 @@ static int netdev_stop(struct net_device *ndev)
+ 		WLAND_DBG(DEFAULT, TRACE, "netif_carrier_off(ndev)\n");
+ 	}
+ 
++	wiphy_lock(ifp->drvr->config->wiphy);
++	wiphy_delayed_work_cancel(ifp->drvr->config->wiphy,
++		&ifp->drvr->config->cqm_work);
++	wiphy_unlock(ifp->drvr->config->wiphy);
++
+ 	wland_cfg80211_down(ndev);
+ 
+ 	return 0;

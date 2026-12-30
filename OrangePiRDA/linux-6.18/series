@@ -56,3 +56,11 @@ i96-0012-wifi-rdawlan-adapt-to-Linux-6.18.patch
 i96-0013-clk-rda8810-change-the-CPU-clock-in-small-steps.patch
 i96-0014-ARM-dts-rda8810pl-add-the-CPU-speeds.patch
 i96-0015-usb-musb-rda-restart-the-port-when-a-VBUS-dip-ends-the-host-role.patch
+i96-0016-clk-rda8810-make-the-UART-clocks-usable.patch
+i96-0017-serial-rda-make-the-speed-and-the-flow-control-work.patch
+i96-0018-wifi-rda-combo-leave-the-Bluetooth-half-to-its-own-driver.patch
+i96-0019-Bluetooth-add-a-driver-for-the-RDA5991g.patch
+i96-0020-ARM-dts-rda8810pl-orangepi-i96-add-Bluetooth.patch
+i96-0021-misc-add-a-driver-for-the-crystal-trim-of-the-RDA8810PL.patch
+i96-0022-ARM-dts-rda8810pl-orangepi-i96-trim-the-crystal.patch
+i96-0023-wifi-rdawlan-stop-searching-for-networks-every-30-seconds.patch

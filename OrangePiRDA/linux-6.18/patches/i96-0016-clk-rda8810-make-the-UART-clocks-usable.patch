@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 17:14:06 +0200
+Subject: [PATCH] clk: rda8810: make the UART clocks usable
+
+The driver gave the baud rate as the rate of a UART clock, and refused the
+highest one. Use the real rate of the clock, which the UART divides by 4
+again, and tell in advance which rate a request leads to. The second source
+is an eighth of the bus PLL, not of the APB2 clock.
+---
+ drivers/clk/rda/clk-rda8810.c | 61 ++++++++++++++++-------------------
+ 1 file changed, 27 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/clk/rda/clk-rda8810.c b/drivers/clk/rda/clk-rda8810.c
+index 8ff7087..38c539f 100644
+--- a/drivers/clk/rda/clk-rda8810.c
++++ b/drivers/clk/rda/clk-rda8810.c
+@@ -49,6 +49,7 @@
+ /* UART Clock Bits */
+ #define AP_UART_DIVIDER GENMASK(9, 0)
+ #define AP_UART_SET_PLL BIT(12)
++#define AP_UART_SRC_FREQ (26 * MHZ)
+ 
+ /* AP Clk Enable */
+ #define AP_ENABLE_CPU_CORE BIT(0)
+@@ -363,42 +364,29 @@ static void apsys_get_reg_div(struct rda_clk_hw *rda_hw, u32 *reg, u32 *div2)
+ 	*div2 = tmp_div2;
+ }
+ 
+-static int apsys_get_uart_clock(unsigned long parent_rate, u32 *reg)
++/*
++ * The clock of a UART: 26 MHz, or an eighth of the bus PLL, divided by
++ * (divider + 2). The UART divides it by 4 again to get the baud rate.
++ */
++static unsigned long apsys_get_uart_clock(u32 reg)
+ {
+-	int clksrc = 26000000;
+-	u32 div;
+-	int rate = 0;
+-
+-	if (*reg & AP_UART_SET_PLL)
+-		clksrc = parent_rate / 8;
+-
+-	div = FIELD_GET(AP_UART_DIVIDER, *reg);
++	unsigned long src = AP_UART_SRC_FREQ;
+ 
+-	/* rate = clksrc / divmode / (div+2) */
+-	rate =  clksrc / 4 / (div + 2);
++	if (reg & AP_UART_SET_PLL)
++		src = AP_PLL_BUS_FREQ / 8;
+ 
+-	return rate;
++	return src / (FIELD_GET(AP_UART_DIVIDER, reg) + 2);
+ }
+ 
+-static int apsys_cal_uart_clock(int freq)
++static u32 apsys_cal_uart_clock(unsigned long rate)
+ {
+-	int new_freq = freq;
+-
+-	/*
+-	 * To calculate maximum clock:
+-	 *     freq = 26 MHz / div / (0 + 2)
+-	 *
+-	 * For lowest clock:
+-	 *     freq = 26 MHz / div / (0x3FF + 2)
+-	 */
+-	if (freq > 3250000)
+-		new_freq = 3250000;
+-	else if (freq < 6342)
+-		new_freq = 6342;
+-
+-	new_freq = (26000000 + 4 / 2 * new_freq) / (4 * new_freq) - 2;
+-
+-	return new_freq;
++	unsigned long div;
++
++	/* Not above 26 MHz, or DIV_ROUND_CLOSEST() might overflow */
++	rate = clamp(rate, 1UL, (unsigned long)AP_UART_SRC_FREQ);
++	div = DIV_ROUND_CLOSEST(AP_UART_SRC_FREQ, rate);
++
++	return clamp(div, 2UL, FIELD_MAX(AP_UART_DIVIDER) + 2UL) - 2;
+ }
+ 
+ /*
+@@ -455,8 +443,6 @@ static int rda8810_clk_set_rate(struct clk_hw *clk, unsigned long rate,
+ 	case CLK_UART2:
+ 	case CLK_UART3:
+ 		val = apsys_cal_uart_clock(rate);
+-		if (val == 0)
+-			return -EINVAL;
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -507,7 +493,7 @@ static unsigned long rda8810_clk_recalc_rate(struct clk_hw *clk,
+ 	case CLK_UART1:
+ 	case CLK_UART2:
+ 	case CLK_UART3:
+-		return apsys_get_uart_clock(parent_rate, &reg);
++		return apsys_get_uart_clock(reg);
+ 	default:
+ 		return 0;
+ 	}
+@@ -516,7 +502,14 @@ static unsigned long rda8810_clk_recalc_rate(struct clk_hw *clk,
+ static long rda8810_clk_round_rate(struct clk_hw *clk, unsigned long rate,
+ 		unsigned long *parent_rate)
+ {
+-	return rate;
++	switch (to_rda_hw(clk)->id) {
++	case CLK_UART1:
++	case CLK_UART2:
++	case CLK_UART3:
++		return apsys_get_uart_clock(apsys_cal_uart_clock(rate));
++	default:
++		return rate;
++	}
+ }
+ 
+ static int rda8810_clk_enable(struct clk_hw *clk)

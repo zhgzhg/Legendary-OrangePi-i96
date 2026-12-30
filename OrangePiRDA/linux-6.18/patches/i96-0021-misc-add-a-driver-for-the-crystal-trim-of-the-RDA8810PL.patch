@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 18:40:51 +0200
+Subject: [PATCH] misc: add a driver for the crystal trim of the RDA8810PL
+
+All clocks of the SoC come from one 26 MHz crystal. The modem's radio
+transceiver sets its exact frequency, and the modem firmware takes the value
+from the calibration data in the NAND flash. On a start from an SD card there
+is no such data, and it takes the middle of the range.
+
+Set it from the device tree, and allow changes through sysfs.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi |   7 +
+ drivers/misc/Kconfig                    |  10 ++
+ drivers/misc/Makefile                   |   1 +
+ drivers/misc/rda-crystal.c              | 195 ++++++++++++++++++++++++
+ 4 files changed, 213 insertions(+)
+ create mode 100644 drivers/misc/rda-crystal.c
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+index 89e426d..0d371f3 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
++++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+@@ -105,6 +105,13 @@ gpioc: gpioc@1a08000 {
+ 			ngpios = <32>;
+ 		};
+ 
++		/* In the radio transceiver, behind its SPI controller */
++		crystal: crystal@1a0c000 {
++			compatible = "rda,8810pl-crystal";
++			reg = <0x1a0c000 0x1000>;
++			status = "disabled";
++		};
++
+ 		/* One bit per pin of GPIO bank A: 1 for GPIO, 0 for SPI etc. */
+ 		pinmux_a: pinmux@1a0900c {
+ 			compatible = "pinctrl-single";
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 73a778c..5344755 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -69,6 +69,16 @@ config RDA_MDSYS
+ 	  Needed for the RDA5991 WiFi/BT combo SDIO data path on boards
+ 	  like the Orange Pi i96.
+ 
++config RDA_CRYSTAL
++	tristate "RDA8810PL crystal trim"
++	depends on RDA_MDSYS
++	help
++	  Sets the exact frequency of the 26 MHz crystal that all clocks of
++	  the RDA8810PL come from. The modem firmware leaves it in the middle
++	  of the range when there is no calibration data, which can be too far
++	  off for WiFi and Bluetooth on boards that share this crystal, like
++	  the Orange Pi i96.
++
+ config IBM_ASM
+ 	tristate "Device driver for IBM RSA service processor"
+ 	depends on X86 && PCI && INPUT
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 8467089..83ac79b 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_AD525X_DPOT_SPI)	+= ad525x_dpot-spi.o
+ obj-$(CONFIG_ATMEL_SSC)		+= atmel-ssc.o
+ obj-$(CONFIG_DUMMY_IRQ)		+= dummy-irq.o
+ obj-$(CONFIG_RDA_MDSYS)		+= rda-mdsys.o
++obj-$(CONFIG_RDA_CRYSTAL)	+= rda-crystal.o
+ obj-$(CONFIG_ICS932S401)	+= ics932s401.o
+ obj-$(CONFIG_LKDTM)		+= lkdtm/
+ obj-$(CONFIG_TI_FPC202)		+= ti_fpc202.o
+diff --git a/drivers/misc/rda-crystal.c b/drivers/misc/rda-crystal.c
+new file mode 100644
+index 0000000..0194ee1
+--- /dev/null
++++ b/drivers/misc/rda-crystal.c
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Trim of the 26 MHz crystal of the RDA8810PL
++ *
++ * All clocks of the SoC, and on boards with a shared crystal those of the
++ * WiFi/Bluetooth chip too, come from one 26 MHz crystal. A register of the
++ * modem's radio transceiver sets the load capacitance of the crystal and so
++ * its exact frequency. The modem firmware writes it at its start, with a value
++ * from the calibration data in the NAND flash. Without this data, as on a
++ * start from an SD card, it takes the middle of the range. The crystal can
++ * then be off by more than the 20 ppm that WiFi and Bluetooth allow.
++ *
++ * The transceiver is only reachable through the modem's radio SPI controller.
++ * The modem does not use it after its start, as long as it does not look for
++ * a mobile network.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kstrtox.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/rda-mdsys.h>
++#include <linux/sysfs.h>
++
++/* Radio SPI controller */
++#define RFSPI_STATUS		0x04
++#define   RFSPI_ACTIVE		BIT(0)
++#define   RFSPI_CMD_LEVEL	GENMASK(12, 8)
++#define   RFSPI_DATA_LEVEL	GENMASK(20, 16)
++#define   RFSPI_BUSY		(RFSPI_ACTIVE | RFSPI_CMD_LEVEL | RFSPI_DATA_LEVEL)
++#define RFSPI_COMMAND		0x0c
++#define   RFSPI_SEND		BIT(0)
++#define   RFSPI_FLUSH		(BIT(8) | BIT(16))
++#define RFSPI_CMD_SIZE		0x10
++#define RFSPI_CMD_DATA		0x14
++
++/* A transceiver command: a zero bit, the register, 16 bits of data */
++#define XCV_REG			GENMASK(30, 23)
++#define XCV_DATA		GENMASK(22, 7)
++
++/* Transceiver registers; the values of 0x30 are those of the modem firmware */
++#define XCV_CTRL		0x30
++#define   XCV_CTRL_CRYSTAL	0xf3
++#define   XCV_CTRL_NORMAL	0x73
++#define XCV_CRYSTAL		0xa6
++#define   XCV_CRYSTAL_TRIM	GENMASK(11, 5)
++#define   XCV_CRYSTAL_FIXED	0x8014
++
++#define RDA_CRYSTAL_TRIM_MAX	127
++
++struct rda_crystal {
++	void __iomem *base;
++	struct mutex lock;	/* one change at a time */
++	u32 trim;
++};
++
++static int rda_crystal_wait(struct rda_crystal *rc)
++{
++	u32 val;
++
++	return readl_poll_timeout(rc->base + RFSPI_STATUS, val,
++				  !(val & RFSPI_BUSY), 1, 1000);
++}
++
++static int rda_crystal_send(struct rda_crystal *rc, u8 reg, u16 data)
++{
++	u32 cmd = FIELD_PREP(XCV_REG, reg) | FIELD_PREP(XCV_DATA, data);
++	int ret, shift;
++
++	ret = rda_crystal_wait(rc);
++	if (ret)
++		return ret;
++
++	writel(RFSPI_FLUSH, rc->base + RFSPI_COMMAND);
++	for (shift = 24; shift >= 0; shift -= 8)
++		writel((cmd >> shift) & 0xff, rc->base + RFSPI_CMD_DATA);
++	writel(sizeof(cmd), rc->base + RFSPI_CMD_SIZE);
++	writel(RFSPI_SEND, rc->base + RFSPI_COMMAND);
++
++	return rda_crystal_wait(rc);
++}
++
++static int rda_crystal_set(struct rda_crystal *rc, u32 trim)
++{
++	int ret, ret2;
++
++	guard(mutex)(&rc->lock);
++
++	ret = rda_crystal_send(rc, XCV_CTRL, XCV_CTRL_CRYSTAL);
++	if (ret)
++		return ret;
++
++	ret = rda_crystal_send(rc, XCV_CRYSTAL, XCV_CRYSTAL_FIXED |
++			       FIELD_PREP(XCV_CRYSTAL_TRIM, trim));
++	ret2 = rda_crystal_send(rc, XCV_CTRL, XCV_CTRL_NORMAL);
++	if (ret || ret2)
++		return ret ?: ret2;
++
++	rc->trim = trim;
++	return 0;
++}
++
++static ssize_t trim_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct rda_crystal *rc = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", rc->trim);
++}
++
++static ssize_t trim_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct rda_crystal *rc = dev_get_drvdata(dev);
++	u32 trim;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &trim);
++	if (ret)
++		return ret;
++	if (trim > RDA_CRYSTAL_TRIM_MAX)
++		return -EINVAL;
++
++	ret = rda_crystal_set(rc, trim);
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(trim);
++
++static struct attribute *rda_crystal_attrs[] = {
++	&dev_attr_trim.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(rda_crystal);
++
++static int rda_crystal_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rda_crystal *rc;
++	u32 trim;
++	int ret;
++
++	/* Without the modem firmware the transceiver has not been set up */
++	if (!rda_mdsys_running())
++		return dev_err_probe(dev, -ENODEV, "the modem is not running\n");
++
++	ret = device_property_read_u32(dev, "rda,trim", &trim);
++	if (ret)
++		return dev_err_probe(dev, ret, "no rda,trim\n");
++	if (trim > RDA_CRYSTAL_TRIM_MAX)
++		return dev_err_probe(dev, -EINVAL, "rda,trim is too large\n");
++
++	rc = devm_kzalloc(dev, sizeof(*rc), GFP_KERNEL);
++	if (!rc)
++		return -ENOMEM;
++
++	rc->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rc->base))
++		return PTR_ERR(rc->base);
++
++	mutex_init(&rc->lock);
++	platform_set_drvdata(pdev, rc);
++
++	ret = rda_crystal_set(rc, trim);
++	if (ret)
++		return dev_err_probe(dev, ret, "setting the trim failed\n");
++
++	return 0;
++}
++
++static const struct of_device_id rda_crystal_of_match[] = {
++	{ .compatible = "rda,8810pl-crystal" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_crystal_of_match);
++
++static struct platform_driver rda_crystal_driver = {
++	.probe = rda_crystal_probe,
++	.driver = {
++		.name = "rda-crystal",
++		.of_match_table = rda_crystal_of_match,
++		.dev_groups = rda_crystal_groups,
++	},
++};
++module_platform_driver(rda_crystal_driver);
++
++MODULE_DESCRIPTION("Trim of the RDA8810PL's 26 MHz crystal");
++MODULE_LICENSE("GPL");

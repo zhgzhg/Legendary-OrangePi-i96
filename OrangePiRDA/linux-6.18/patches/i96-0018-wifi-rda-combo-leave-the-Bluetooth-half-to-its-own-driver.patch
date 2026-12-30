@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 17:14:06 +0200
+Subject: [PATCH] wifi: rda-combo: leave the Bluetooth half to its own driver
+
+Switch it off at the start instead of on, and let the Bluetooth driver power
+it up, calibrate it and switch it off again. A restart of the SoC left it
+running before, and then the WLAN half was started without the soft reset.
+---
+ .../rdacombodev/rda_5991g_power_ctrl.c        |  4 +--
+ .../rdaw80211/rdacombodev/rda_combo.h         | 12 ++-----
+ .../rdacombodev/rda_combo_power_main.c        | 31 +++++++++----------
+ include/linux/rda-combo.h                     | 26 ++++++++++++++++
+ 4 files changed, 45 insertions(+), 28 deletions(-)
+ create mode 100644 include/linux/rda-combo.h
+
+diff --git a/drivers/net/wireless/rdaw80211/rdacombodev/rda_5991g_power_ctrl.c b/drivers/net/wireless/rdaw80211/rdacombodev/rda_5991g_power_ctrl.c
+index 44bcf83..b38a845 100644
+--- a/drivers/net/wireless/rdaw80211/rdacombodev/rda_5991g_power_ctrl.c
++++ b/drivers/net/wireless/rdaw80211/rdacombodev/rda_5991g_power_ctrl.c
+@@ -684,7 +684,7 @@ int rda_5991g_bt_power_off(void)
+ 	return ret;
+ }
+ // add for pta
+-static int RDA5991g_bt_dc_cal_fix_gain(void)
++int rda_5991g_bt_calibrate(void)
+ {
+ 	int ret = 0;
+ 	int is_wfen;
+@@ -756,7 +756,7 @@ long rda_5991g_pw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		}
+ 		// add for pta
+ 	case RDA_BT_DC_CAL_IOCTL_FIX_5991_LNA_GAIN:
+-		ret = RDA5991g_bt_dc_cal_fix_gain();
++		ret = rda_5991g_bt_calibrate();
+ 		break;
+ 		// add for pta
+ 	default:
+diff --git a/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo.h b/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo.h
+index 76f1e42..61c2449 100644
+--- a/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo.h
++++ b/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo.h
+@@ -1,6 +1,7 @@
+ #ifndef __RDA_COMBO_H__
+ #define __RDA_COMBO_H__
+ 
++#include <linux/rda-combo.h>
+ #include <linux/types.h>
+ #include <linux/string.h>
+ #include <linux/i2c.h>
+@@ -104,13 +105,6 @@ int rda_write_data_to_rf_from_firmware(struct i2c_client* client, char *data_nam
+   * else use 24MHZ FREQ.
+ */
+ #define COMBO_WITH_26MHZ
+-#define WLAN_VERSION_90_D (1)
+-#define WLAN_VERSION_90_E (2)
+-#define WLAN_VERSION_91   (3)
+-#define WLAN_VERSION_91_E (4)
+-#define WLAN_VERSION_91_F (5)
+-#define WLAN_VERSION_91_G (6)
+-
+ 
+ #define CLOCK_WLAN (1 << 0)
+ #define CLOCK_BT (1 << 1)
+@@ -148,14 +142,11 @@ void disable_26m_rtc(u8 mask);
+ void rda_combo_i2c_lock(void);
+ void rda_combo_i2c_unlock(void);
+ 
+-u32 rda_wlan_version(void);
+ int check_test_mode(void);
+ int check_role_mode(void);
+ void rda_combo_set_wake_lock(void);
+ int rda_wifi_power_on(void);
+ int rda_wifi_power_off(void);
+-int rda_bt_power_on(void);
+-int rda_bt_power_off(void);
+ 
+ int rda_5990_wifi_power_off(void);
+ int rda_5990_wifi_power_on(void);
+@@ -187,6 +178,7 @@ int rda_5991g_bt_power_on(void);
+ 
+ int rda_5991e_bt_power_off(void);
+ int rda_5991f_bt_power_off(void);
++int rda_5991g_bt_calibrate(void);
+ int rda_5991g_bt_power_off(void);
+ 
+ int rda_5991e_fm_power_on(void);
+diff --git a/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo_power_main.c b/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo_power_main.c
+index c372cab..2cfe60a 100644
+--- a/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo_power_main.c
++++ b/drivers/net/wireless/rdaw80211/rdacombodev/rda_combo_power_main.c
+@@ -363,6 +363,15 @@ int rda_bt_power_off(void)
+ }
+ EXPORT_SYMBOL(rda_bt_power_off);
+ 
++int rda_bt_calibrate(void)
++{
++	if (rda_wlan_version() != WLAN_VERSION_91_G)
++		return -EOPNOTSUPP;
++
++	return rda_5991g_bt_calibrate() ? -EIO : 0;
++}
++EXPORT_SYMBOL(rda_bt_calibrate);
++
+ /* ---- the four I2C control clients, instantiated from DT ---- */
+ 
+ static void rda_combo_clients_ready(struct device *dev)
+@@ -391,7 +400,13 @@ static void rda_combo_clients_ready(struct device *dev)
+ 	 * The off half is harmless against a genuinely cold chip. Pairing it
+ 	 * with an immediate power-on and no settle delay matches the vendor's
+ 	 * own retry idiom in rda_5990_wifi_power_on().
++	 *
++	 * The Bluetooth half goes first: as long as it is on, the WLAN half
++	 * takes a short path that leaves out the soft reset. It stays off, the
++	 * Bluetooth driver powers it up when it is used.
+ 	 */
++	if (rda_bt_power_off())
++		dev_dbg(dev, "bt pre-init power off reported an error\n");
+ 	if (rda_wifi_power_off())
+ 		dev_dbg(dev, "wifi pre-init power off reported an error\n");
+ 
+@@ -404,22 +419,6 @@ static void rda_combo_clients_ready(struct device *dev)
+ 		dev_warn(dev, "wifi power on failed\n");
+ 	else
+ 		dev_info(dev, "wifi powered on\n");
+-
+-	/*
+-	 * Same for the BT half. Its power sequence has been ported since the
+-	 * combo driver landed but nothing ever called it, so the chip's BT
+-	 * side stayed dark and the HCI UART had nothing to talk to.
+-	 *
+-	 * Failure is not fatal: WLAN is the reason this driver exists, and a
+-	 * board with no BT antenna or an unpopulated combo variant should
+-	 * still get wlan0.
+-	 *
+-	 * TODO: move under rfkill, together with the WLAN side above.
+-	 */
+-	if (rda_bt_power_on())
+-		dev_warn(dev, "bt power on failed\n");
+-	else
+-		dev_info(dev, "bt powered on\n");
+ }
+ 
+ static int rda_combo_client_probe(struct i2c_client *client)
+diff --git a/include/linux/rda-combo.h b/include/linux/rda-combo.h
+new file mode 100644
+index 0000000..a108a9a
+--- /dev/null
++++ b/include/linux/rda-combo.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Power control of the RDA599x WiFi/Bluetooth chips, over I2C
++ */
++#ifndef __LINUX_RDA_COMBO_H
++#define __LINUX_RDA_COMBO_H
++
++#include <linux/types.h>
++
++#define WLAN_VERSION_90_D (1)
++#define WLAN_VERSION_90_E (2)
++#define WLAN_VERSION_91   (3)
++#define WLAN_VERSION_91_E (4)
++#define WLAN_VERSION_91_F (5)
++#define WLAN_VERSION_91_G (6)
++
++/* The chip as WLAN_VERSION_*, 0 while it is not known yet */
++u32 rda_wlan_version(void);
++
++int rda_bt_power_on(void);
++int rda_bt_power_off(void);
++
++/* Calibrate the receiver, after the radio settings were sent over the UART */
++int rda_bt_calibrate(void);
++
++#endif /* __LINUX_RDA_COMBO_H */

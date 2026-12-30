@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 17:14:07 +0200
+Subject: [PATCH] ARM: dts: rda8810pl-orangepi-i96: add Bluetooth
+
+Give the UART its real clock. The "fixed" clock it had meant that its speed
+could not be set: the port ran at 24 kbaud, the slowest it can, so the chip
+never understood a command.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 9b55cc9..c11a4ce 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -195,9 +195,15 @@ spidev@0 {
+ 	};
+ };
+ 
++/* Wired to the Bluetooth half of the RDA5991, with RTS and CTS */
+ &uart1 {
+ 	status = "okay";
+-	clocks = <&uart_clk>;
++	clocks = <&ap_syscon CLK_UART1>;
++
++	bluetooth {
++		compatible = "rda,rda5991g-bt";
++		max-speed = <921600>;
++	};
+ };
+ 
+ &uart2 {

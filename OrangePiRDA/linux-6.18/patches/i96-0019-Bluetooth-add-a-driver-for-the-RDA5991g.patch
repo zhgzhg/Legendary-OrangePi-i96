@@ -1,0 +1,598 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 17:14:06 +0200
+Subject: [PATCH] Bluetooth: add a driver for the RDA5991g
+
+The Bluetooth half of this chip speaks plain HCI (H4) over a UART. It starts
+at 115200 baud and wants settings and fixes for its ROM firmware before use.
+Send them, change to the working speed, and give the chip an address made
+from the number of the SD card, since it has none of its own.
+
+The settings are those of RDA's Android code, taken from
+https://github.com/well0nez/RDA5991g_patchram
+
+It is a Bluetooth 2.1 + EDR chip, without Low Energy.
+---
+ drivers/bluetooth/Kconfig   |  13 +
+ drivers/bluetooth/Makefile  |   1 +
+ drivers/bluetooth/hci_rda.c | 536 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 550 insertions(+)
+ create mode 100644 drivers/bluetooth/hci_rda.c
+
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 7df69cc..162950d 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -147,6 +147,19 @@ config BT_HCIUART_NOKIA
+ 
+ 	  Say Y here to compile support for Nokia's H4+ protocol.
+ 
++config BT_HCIUART_RDA
++	tristate "RDA5991g support"
++	depends on BT_HCIUART
++	depends on BT_HCIUART_SERDEV
++	depends on RDA_COMBO
++	select BT_HCIUART_H4
++	help
++	  Bluetooth half of the RDA5991g WiFi/Bluetooth/FM chip, for example
++	  on the Orange Pi i96.
++
++	  Say Y here to compile support for it into the kernel, or M to build
++	  a module called hci_rda.
++
+ config BT_HCIUART_BCSP
+ 	bool "BCSP protocol support"
+ 	depends on BT_HCIUART
+diff --git a/drivers/bluetooth/Makefile b/drivers/bluetooth/Makefile
+index 8185651..db20d3c 100644
+--- a/drivers/bluetooth/Makefile
++++ b/drivers/bluetooth/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_BT_VIRTIO)		+= virtio_bt.o
+ obj-$(CONFIG_BT_NXPUART)	+= btnxpuart.o
+ 
+ obj-$(CONFIG_BT_HCIUART_NOKIA)	+= hci_nokia.o
++obj-$(CONFIG_BT_HCIUART_RDA)	+= hci_rda.o
+ 
+ obj-$(CONFIG_BT_HCIRSI)		+= btrsi.o
+ 
+diff --git a/drivers/bluetooth/hci_rda.c b/drivers/bluetooth/hci_rda.c
+new file mode 100644
+index 0000000..e649dbe
+--- /dev/null
++++ b/drivers/bluetooth/hci_rda.c
+@@ -0,0 +1,536 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Bluetooth half of the RDA5991g WiFi/Bluetooth/FM chip
++ *
++ * The chip speaks plain HCI over a UART (H4), at 115200 baud after power-on.
++ * Before use it wants settings and fixes for its ROM firmware, sent as vendor
++ * HCI commands. They are lost when it is switched off, so they are sent each
++ * time the adapter is powered up.
++ *
++ * The sequence and its values come from RDA's Android code, through
++ * https://github.com/well0nez/RDA5991g_patchram
++ */
++
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/rda-combo.h>
++#include <linux/rda-mmc.h>
++#include <linux/serdev.h>
++#include <linux/skbuff.h>
++#include <linux/unaligned.h>
++
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++#include <net/bluetooth/hci_h4.h>
++
++#include "hci_uart.h"
++
++#define RDA_BT_INIT_SPEED	115200
++#define RDA_BT_OPER_SPEED	921600
++
++/* Vendor commands */
++#define RDA_BT_WRITE_MEM	0xfd02
++#define RDA_BT_WRITE_PSKEY	0xfd05
++#define RDA_BT_SET_BDADDR	0xfc1a
++
++/* Settings written with RDA_BT_WRITE_PSKEY */
++#define RDA_BT_KEY_SYS_CONFIG	0x15
++#define RDA_BT_KEY_SLEEP	0x21
++#define RDA_BT_KEY_RF		0x24
++#define RDA_BT_KEY_UART		0x31
++#define RDA_BT_KEY_HOST_WAKE	0x35
++
++#define RDA_BT_KEY_MAX_LEN	13
++
++struct rda_bt_reg {
++	u32 addr;
++	u32 val;
++};
++
++struct rda_bt_dev {
++	struct hci_uart hu;
++	struct sk_buff *rx_skb;
++	struct sk_buff_head txq;
++	u32 oper_speed;
++};
++
++/* Pin functions, then hardware flow control */
++static const struct rda_bt_reg rda5991g_uart[] = {
++	{ 0x40200044, 0x0000007f },
++	{ 0x50000010, 0x00000122 },
++};
++
++/* Radio settings, before the DC calibration */
++static const struct rda_bt_reg rda5991g_rf[] = {
++	{ 0x40240000, 0x2004f39c },
++	{ 0x40220304, 0x00004003 },
++	{ 0x40220308, 0x000025fd },
++	{ 0x4022030c, 0x00008074 },
++	{ 0x40220310, 0x00000208 },
++	{ 0x4022032c, 0x0000a004 },
++	{ 0x40220330, 0x00000010 },
++	{ 0x402202fc, 0x00000001 },
++	{ 0x40220314, 0x00003000 },
++	{ 0x4022031c, 0x00005931 },
++	{ 0x40220324, 0x00000008 },
++	{ 0x402202fc, 0x00000000 },
++};
++
++/* Feature bits, power control, sharing the antenna with WiFi */
++static const struct rda_bt_reg rda5991g_misc[] = {
++	{ 0x80002374, 0x00010a02 },
++	{ 0x80000520, 0x00040fba },
++	{ 0x80000524, 0x00000001 },
++	{ 0x80000470, 0xfa8dffff },
++	{ 0x80000474, 0x83793998 },
++	{ 0x40200030, 0x000012e9 },
++	{ 0x800004c8, 0x000a12e9 },
++	{ 0x800004cc, 0x040412e9 },
++	{ 0x800004d0, 0x00b40150 },
++	{ 0x800004d4, 0x00080006 },
++	{ 0x40200010, 0x00007f7f },
++	{ 0x40200004, 0x00007f7c },
++	{ 0x4024002c, 0x00b81000 },
++	{ 0x40200044, 0x0000007f },
++	{ 0x40200050, 0xffaffcaa },
++	{ 0x40200058, 0x00ac0011 },
++	{ 0x40240004, 0xc0020201 },
++	/*
++	 * Turns of Bluetooth and WiFi while a device is connected, in slots of
++	 * 625 us: 48 each with data, 16 and 48 without. RDA's 112 and 160 stop
++	 * Bluetooth for 100 ms at a time, which is too long for music.
++	 */
++	{ 0x800033cc, 0x00100001 },
++	{ 0x800033d0, 0x00300030 },
++	{ 0x800033d4, 0x00100030 },
++	{ 0x800033d8, 0x00000030 },
++};
++
++/* Fixes for the firmware in the chip's ROM; the last write turns them on */
++static const struct rda_bt_reg rda5991g_patch[] = {
++	{ 0x40180004, 0x00011e30 },
++	{ 0x40180024, 0x00000014 },
++	{ 0x40180008, 0x0000f8e0 },
++	{ 0x40180028, 0x0000fd38 },
++	{ 0x4018000c, 0x0000fa04 },
++	{ 0x4018002c, 0x0000fd38 },
++	{ 0x40180010, 0x0002a718 },
++	{ 0x40180030, 0x000073dc },
++	{ 0x40180018, 0x0001131c },
++	{ 0x40180038, 0x00000014 },
++	{ 0x80000060, 0xe3a0f102 },
++	{ 0x80000000, 0xea000017 },
++	{ 0x80000064, 0xe5850014 },
++	{ 0x80000068, 0xe3500000 },
++	{ 0x8000006c, 0x05971058 },
++	{ 0x80000070, 0x02011001 },
++	{ 0x80000074, 0x03510001 },
++	{ 0x80000078, 0xe5972020 },
++	{ 0x8000007c, 0x03822001 },
++	{ 0x80000080, 0x05872020 },
++	{ 0x80000084, 0x08bd87f0 },
++	{ 0x80000088, 0xe59f3008 },
++	{ 0x8000008c, 0xe0032002 },
++	{ 0x80000090, 0xe5872020 },
++	{ 0x80000094, 0xe8bd87f0 },
++	{ 0x80000098, 0xfffffffe },
++	{ 0x40180014, 0x00000df8 },
++	{ 0x40180034, 0x80000060 },
++	{ 0x4018001c, 0x00010814 },
++	{ 0x4018003c, 0x000232fc },
++	{ 0x40180020, 0x00000f84 },
++	{ 0x40180040, 0x00001034 },
++	{ 0x800003b0, 0xe3d440ff },
++	{ 0x40180104, 0x00000c04 },
++	{ 0x40180124, 0x800003b0 },
++	{ 0x40180108, 0x00000f8c },
++	{ 0x40180128, 0x0000289c },
++	{ 0x4018010c, 0x0000a044 },
++	{ 0x4018012c, 0x00000014 },
++	{ 0x8000026c, 0xe59f6018 },
++	{ 0x80000270, 0xe5966000 },
++	{ 0x80000274, 0xe3560000 },
++	{ 0x80000278, 0x159ff004 },
++	{ 0x8000027c, 0xe3500001 },
++	{ 0x80000280, 0xe59ff000 },
++	{ 0x80000284, 0x0001135c },
++	{ 0x80000288, 0x0001134c },
++	{ 0x8000028c, 0x8000078e },
++	{ 0x80000290, 0xe3a0f142 },
++	{ 0x80000010, 0xea000095 },
++	{ 0x40180110, 0x00011348 },
++	{ 0x40180130, 0x80000290 },
++	{ 0x40180000, 0x0000ffff },
++	{ 0x40180000, 0x0000feff },
++};
++
++static const u8 rda5991g_key_host_wake[] = {
++	0xc0, 0xfc, 0xc1, 0xfc, 0x8a, 0x00, 0xa0, 0x00, 0xa0, 0x00
++};
++
++/* The chip's own sleep mode stays off */
++static const u8 rda5991g_key_sleep[] = { 0x00, 0x10, 0x50, 0x01, 0x0a, 0x08 };
++
++static const u8 rda5991g_key_sys_config[] = { 0x10, 0x20, 0x08, 0x00 };
++
++static const u8 rda5991g_key_rf[] = {
++	0x00, 0x0a, 0x00, 0x0c, 0x40, 0x30, 0xb5, 0x30, 0xb5, 0x30, 0xba, 0xba
++};
++
++static int rda_bt_write_regs(struct hci_dev *hdev, const struct rda_bt_reg *regs,
++			     unsigned int count)
++{
++	struct {
++		u8 type;	/* 0: 32 bit words, answer with an event */
++		u8 count;
++		__le32 addr;
++		__le32 val;
++	} __packed cmd = { .type = 0, .count = 1 };
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		cmd.addr = cpu_to_le32(regs[i].addr);
++		cmd.val = cpu_to_le32(regs[i].val);
++		ret = __hci_cmd_sync_status(hdev, RDA_BT_WRITE_MEM, sizeof(cmd),
++					    &cmd, HCI_CMD_TIMEOUT);
++		if (ret) {
++			bt_dev_err(hdev, "writing register %08x failed: %d",
++				   regs[i].addr, ret);
++			return ret < 0 ? ret : -EIO;
++		}
++	}
++
++	return 0;
++}
++
++static int rda_bt_write_key(struct hci_dev *hdev, u8 key, const u8 *data,
++			    size_t len)
++{
++	u8 cmd[1 + RDA_BT_KEY_MAX_LEN];
++	int ret;
++
++	cmd[0] = key;
++	memcpy(&cmd[1], data, len);
++
++	ret = __hci_cmd_sync_status(hdev, RDA_BT_WRITE_PSKEY, 1 + len, cmd,
++				    HCI_CMD_TIMEOUT);
++	if (ret) {
++		bt_dev_err(hdev, "writing setting %02x failed: %d", key, ret);
++		return ret < 0 ? ret : -EIO;
++	}
++
++	return 0;
++}
++
++/*
++ * The chip answers this command at the new speed, so the port has to change
++ * its speed between the command and the answer. Hold the answer back with RTS
++ * meanwhile. It is not waited for: that the chip understands the next command
++ * is the better proof.
++ */
++static int rda_bt_set_speed(struct hci_uart *hu, u32 speed)
++{
++	struct serdev_device *serdev = hu->serdev;
++	u8 cmd[] = {
++		HCI_COMMAND_PKT, RDA_BT_WRITE_PSKEY & 0xff,
++		RDA_BT_WRITE_PSKEY >> 8, 1 + RDA_BT_KEY_MAX_LEN,
++		RDA_BT_KEY_UART, 0x00, 0x00, 0x03, 0x30, 0x00,
++		0, 0, 0, 0,	/* speed */
++		0, 0, 0, 0,	/* speed */
++	};
++	int ret;
++
++	put_unaligned_le32(speed, &cmd[10]);
++	put_unaligned_le32(speed, &cmd[14]);
++
++	serdev_device_set_rts(serdev, false);
++
++	ret = serdev_device_write_buf(serdev, cmd, sizeof(cmd));
++	if (ret == sizeof(cmd)) {
++		serdev_device_wait_until_sent(serdev, msecs_to_jiffies(100));
++		serdev_device_set_baudrate(serdev, speed);
++		msleep(20);
++		ret = 0;
++	} else if (ret >= 0) {
++		ret = -EIO;
++	}
++
++	serdev_device_set_rts(serdev, true);
++	msleep(20);
++
++	return ret;
++}
++
++static int rda_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++{
++	int ret;
++
++	ret = __hci_cmd_sync_status(hdev, RDA_BT_SET_BDADDR, sizeof(*bdaddr),
++				    bdaddr, HCI_CMD_TIMEOUT);
++	if (ret) {
++		bt_dev_err(hdev, "setting the address failed: %d", ret);
++		return ret < 0 ? ret : -EIO;
++	}
++
++	return 0;
++}
++
++/*
++ * The chip has no address of its own. Derive one from the SD card the board
++ * started from, as the WiFi driver does, but with another first byte: 0x06 is
++ * locally administered too.
++ */
++static void rda_bt_default_bdaddr(struct hci_dev *hdev)
++{
++	u32 cid[4];
++
++	if (!rda_mmc_get_boot_cid(cid))
++		return;
++
++	hdev->public_addr.b[5] = 0x06;
++	hdev->public_addr.b[4] = cid[0] >> 16;
++	hdev->public_addr.b[3] = cid[2] >> 16;
++	hdev->public_addr.b[2] = cid[2] >> 8;
++	hdev->public_addr.b[1] = cid[2];
++	hdev->public_addr.b[0] = cid[3] >> 24;
++}
++
++static int rda_bt_load(struct hci_uart *hu)
++{
++	struct rda_bt_dev *bt = hu->priv;
++	struct hci_dev *hdev = hu->hdev;
++	int ret;
++
++	ret = rda_bt_write_regs(hdev, rda5991g_uart, ARRAY_SIZE(rda5991g_uart));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_write_regs(hdev, rda5991g_rf, ARRAY_SIZE(rda5991g_rf));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_calibrate();
++	if (ret) {
++		bt_dev_err(hdev, "calibration failed: %d", ret);
++		return ret;
++	}
++
++	ret = rda_bt_write_regs(hdev, rda5991g_misc, ARRAY_SIZE(rda5991g_misc));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_write_key(hdev, RDA_BT_KEY_HOST_WAKE,
++			       rda5991g_key_host_wake,
++			       sizeof(rda5991g_key_host_wake));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_write_key(hdev, RDA_BT_KEY_SLEEP, rda5991g_key_sleep,
++			       sizeof(rda5991g_key_sleep));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_write_key(hdev, RDA_BT_KEY_SYS_CONFIG,
++			       rda5991g_key_sys_config,
++			       sizeof(rda5991g_key_sys_config));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_write_key(hdev, RDA_BT_KEY_RF, rda5991g_key_rf,
++			       sizeof(rda5991g_key_rf));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_write_regs(hdev, rda5991g_patch, ARRAY_SIZE(rda5991g_patch));
++	if (ret)
++		return ret;
++
++	ret = rda_bt_set_speed(hu, bt->oper_speed);
++	if (ret) {
++		bt_dev_err(hdev, "changing the speed failed: %d", ret);
++		return ret;
++	}
++
++	return __hci_cmd_sync_status(hdev, HCI_OP_RESET, 0, NULL,
++				     HCI_INIT_TIMEOUT);
++}
++
++static int rda_bt_shutdown(struct hci_dev *hdev)
++{
++	rda_bt_power_off();
++	return 0;
++}
++
++static int rda_bt_setup(struct hci_uart *hu)
++{
++	struct hci_dev *hdev = hu->hdev;
++	int ret;
++
++	hdev->set_bdaddr = rda_bt_set_bdaddr;
++	hdev->shutdown = rda_bt_shutdown;
++	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
++	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++	/* The chip fills page 2 with random data */
++	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
++
++	/* A real start: the chip keeps its state when only the SoC restarts */
++	rda_bt_power_off();
++	msleep(20);
++	ret = rda_bt_power_on();
++	if (ret) {
++		bt_dev_err(hdev, "switching the chip on failed: %d", ret);
++		return ret < 0 ? ret : -EIO;
++	}
++	msleep(50);
++
++	serdev_device_set_baudrate(hu->serdev, RDA_BT_INIT_SPEED);
++	serdev_device_set_flow_control(hu->serdev, true);
++
++	ret = rda_bt_load(hu);
++	if (ret) {
++		rda_bt_power_off();
++		return ret < 0 ? ret : -EIO;
++	}
++
++	if (!bacmp(&hdev->public_addr, BDADDR_ANY))
++		rda_bt_default_bdaddr(hdev);
++
++	return 0;
++}
++
++static int rda_bt_open(struct hci_uart *hu)
++{
++	return 0;
++}
++
++static int rda_bt_flush(struct hci_uart *hu)
++{
++	struct rda_bt_dev *bt = hu->priv;
++
++	skb_queue_purge(&bt->txq);
++	return 0;
++}
++
++static int rda_bt_close(struct hci_uart *hu)
++{
++	struct rda_bt_dev *bt = hu->priv;
++
++	skb_queue_purge(&bt->txq);
++	kfree_skb(bt->rx_skb);
++	bt->rx_skb = NULL;
++
++	/* There is no shutdown call when the device goes away */
++	rda_bt_power_off();
++	return 0;
++}
++
++static int rda_bt_enqueue(struct hci_uart *hu, struct sk_buff *skb)
++{
++	struct rda_bt_dev *bt = hu->priv;
++
++	memcpy(skb_push(skb, 1), &hci_skb_pkt_type(skb), 1);
++	skb_queue_tail(&bt->txq, skb);
++	return 0;
++}
++
++static struct sk_buff *rda_bt_dequeue(struct hci_uart *hu)
++{
++	struct rda_bt_dev *bt = hu->priv;
++
++	return skb_dequeue(&bt->txq);
++}
++
++static const struct h4_recv_pkt rda_bt_recv_pkts[] = {
++	{ H4_RECV_ACL,   .recv = hci_recv_frame },
++	{ H4_RECV_SCO,   .recv = hci_recv_frame },
++	{ H4_RECV_EVENT, .recv = hci_recv_frame },
++};
++
++static int rda_bt_recv(struct hci_uart *hu, const void *data, int count)
++{
++	struct rda_bt_dev *bt = hu->priv;
++
++	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
++		return -EUNATCH;
++
++	bt->rx_skb = h4_recv_buf(hu, bt->rx_skb, data, count, rda_bt_recv_pkts,
++				 ARRAY_SIZE(rda_bt_recv_pkts));
++	if (IS_ERR(bt->rx_skb)) {
++		int err = PTR_ERR(bt->rx_skb);
++
++		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
++		bt->rx_skb = NULL;
++		return err;
++	}
++
++	return count;
++}
++
++static const struct hci_uart_proto rda_bt_proto = {
++	.id		= HCI_UART_H4,
++	.name		= "RDA",
++	.manufacturer	= 97,	/* RDA Microelectronics */
++	.open		= rda_bt_open,
++	.close		= rda_bt_close,
++	.flush		= rda_bt_flush,
++	.setup		= rda_bt_setup,
++	.recv		= rda_bt_recv,
++	.enqueue	= rda_bt_enqueue,
++	.dequeue	= rda_bt_dequeue,
++};
++
++static int rda_bt_probe(struct serdev_device *serdev)
++{
++	struct device *dev = &serdev->dev;
++	struct rda_bt_dev *bt;
++	u32 version;
++
++	version = rda_wlan_version();
++	if (!version)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "waiting for the power control\n");
++	if (version != WLAN_VERSION_91_G)
++		return dev_err_probe(dev, -ENODEV,
++				     "no settings for chip version %u\n", version);
++
++	bt = devm_kzalloc(dev, sizeof(*bt), GFP_KERNEL);
++	if (!bt)
++		return -ENOMEM;
++
++	bt->oper_speed = RDA_BT_OPER_SPEED;
++	of_property_read_u32(dev->of_node, "max-speed", &bt->oper_speed);
++	skb_queue_head_init(&bt->txq);
++	bt->hu.serdev = serdev;
++	bt->hu.priv = bt;
++	serdev_device_set_drvdata(serdev, &bt->hu);
++
++	return hci_uart_register_device(&bt->hu, &rda_bt_proto);
++}
++
++static void rda_bt_remove(struct serdev_device *serdev)
++{
++	hci_uart_unregister_device(serdev_device_get_drvdata(serdev));
++}
++
++static const struct of_device_id rda_bt_of_match[] = {
++	{ .compatible = "rda,rda5991g-bt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_bt_of_match);
++
++static struct serdev_device_driver rda_bt_driver = {
++	.probe = rda_bt_probe,
++	.remove = rda_bt_remove,
++	.driver = {
++		.name = "hci_rda",
++		.of_match_table = rda_bt_of_match,
++	},
++};
++module_serdev_device_driver(rda_bt_driver);
++
++MODULE_DESCRIPTION("Bluetooth driver for the RDA5991g");
++MODULE_LICENSE("GPL");

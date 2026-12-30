@@ -8,6 +8,8 @@ fdisk parted dosfstools
 # network
 network-manager wpasupplicant wireless-regdb iw wireless-tools rfkill
 net-tools iputils-ping openssh-server curl can-utils
+# Bluetooth, and sound on Bluetooth speakers
+bluez bluez-alsa-utils libasound2-plugin-bluez mpg123
 # hardware
 usbutils lshw gpiod python3-libgpiod i2c-tools python3-smbus alsa-utils
 u-boot-tools trace-cmd

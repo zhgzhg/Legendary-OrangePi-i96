@@ -4,9 +4,10 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 
 | Works | Does not work yet |
 |---|---|
-| SD card, including TRIM | Bluetooth |
-| USB host (SR9700 / QF9700 Ethernet tested) | USB device mode (HID gadget) |
-| WiFi as a client | Audio |
+| SD card, including TRIM | USB device mode (HID gadget) |
+| USB host (SR9700 / QF9700 Ethernet tested) | Audio on the 40-pin header (I2S) |
+| WiFi as a client | WiFi as an access point (not tested) |
+| Bluetooth, for example speakers | Bluetooth headset microphones |
 | GPIO, LEDs, I2C driver (I2C not tested) | Camera, NAND |
 | SPI on the 40-pin header | WiringPi, OPi.GPIO, opio (use `gpiod`) |
 | CPU frequency scaling | |
@@ -18,7 +19,7 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, SPI, general purpose outputs, LEDs, CPU frequency scaling, fixes for the SD and serial drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, SPI, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot
@@ -44,6 +45,27 @@ The first start takes a little longer: it grows the root filesystem to the size 
 
 The LEDs are `green:led2`, `green:led3` and `green:led5`, as printed on the board. `cat .../trigger` lists what they can show.
 
+### Bluetooth
+
+The chip is an RDA5991g: Bluetooth 2.1 with EDR. It does not support Bluetooth Low Energy, which most sensors, trackers and newer keyboards and mice need. Tested with a Bluetooth speaker, and with an Android phone that sent a file. Receiving files needs the package `bluez-obexd`, which is not in the image.
+
+Put the other device into pairing mode, then run `bluetoothctl` and enter these commands. Use the address that the scan shows, and stay in the same session:
+
+    scan bredr
+    pair 11:22:33:44:55:66
+    trust 11:22:33:44:55:66
+    connect 11:22:33:44:55:66
+
+A connected speaker is the ALSA device `bluealsa`:
+
+    mpg123 -a bluealsa song.mp3
+    aplay -D bluealsa sound.wav
+    bluealsa-cli list-pcms                                  # then: bluealsa-cli volume PCM 80
+
+WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed while a Bluetooth device is connected but silent, and still reaches 50 to 100 kB/s while music plays. When WiFi data arrives in bursts, the music can pause for 0.2 to 0.6 seconds. Internet radio over WiFi does this every few seconds, over USB Ethernet it does not.
+
+The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time.
+
 ### CPU speed
 
 The CPU runs at 329, 395, 494 or 988 MHz and changes the speed by itself, depending on the load. To keep it at the highest speed until the next restart:
@@ -51,6 +73,12 @@ The CPU runs at 329, 395, 494 or 988 MHz and changes the speed by itself, depend
     echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_governor
 
 `ondemand` is the default, `powersave` keeps the lowest speed.
+
+### Clock
+
+The board's clock and its radio depend on a 26 MHz crystal, which ran 53 ppm slow on the tested board. The device tree corrects this with `rda,trim`, from 0 to 127; a higher value is faster. To try another value until the next restart:
+
+    echo 120 | sudo tee /sys/devices/platform/modem@10000000/11a0c000.crystal/trim
 
 ### SPI
 
