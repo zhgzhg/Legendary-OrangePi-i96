@@ -48,3 +48,7 @@ i96-0004-usb-musb-host-add-two-quirks-for-the-RDA8810PL.patch
 i96-0005-usb-musb-add-RDA8810PL-glue-layer.patch
 i96-0006-ARM-dts-unisoc-rda8810pl-add-USB-host-enable-it-on-t.patch
 i96-0007-mmc-rda-ask-an-SD-card-itself-whether-it-is-busy.patch
+i96-0008-mmc-rda-take-scattered-requests-of-up-to-512-KB.patch
+i96-0009-ARM-dts-rda8810pl-orangepi-i96-add-the-LEDs.patch
+i96-0010-spi-add-a-driver-for-the-RDA8810PL.patch
+i96-0011-ARM-dts-rda8810pl-add-SPI-use-SPI2-on-the-Orange-Pi-.patch

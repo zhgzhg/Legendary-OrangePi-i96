@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 14:39:30 +0200
+Subject: [PATCH] spi: add a driver for the RDA8810PL
+
+The vendor's driver uses the queueing interface that the SPI core dropped,
+ignores CPHA and leaves the timing to platform data. The timing it had for
+spidev sends seven clock pulses per byte. Write a new one, without DMA.
+
+The delays were found by watching the pins through the GPIO block while the
+controller sent. Tested on the Orange Pi i96 in all four modes from 100 kHz
+to 50 MHz, with the controller reading back its own output and with a wire
+from DIO to DI.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/spi/Kconfig   |   7 +
+ drivers/spi/Makefile  |   1 +
+ drivers/spi/spi-rda.c | 326 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 334 insertions(+)
+ create mode 100644 drivers/spi/spi-rda.c
+
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index cda333f..40b82df 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -816,6 +816,13 @@ config SPI_PXA2XX
+ config SPI_PXA2XX_PCI
+ 	def_tristate SPI_PXA2XX && PCI && COMMON_CLK
+ 
++config SPI_RDA
++	tristate "RDA Micro SPI controller"
++	depends on ARCH_RDA || COMPILE_TEST
++	help
++	  This selects a driver for the SPI controllers of the RDA Micro
++	  RDA8810PL.
++
+ config SPI_ROCKCHIP
+ 	tristate "Rockchip SPI controller driver"
+ 	depends on ARCH_ROCKCHIP || COMPILE_TEST
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index 6af5484..e20fe7f 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -111,6 +111,7 @@ obj-$(CONFIG_SPI_PXA2XX_PCI)		+= spi-pxa2xx-pci.o
+ obj-$(CONFIG_SPI_QCOM_GENI)		+= spi-geni-qcom.o
+ obj-$(CONFIG_SPI_QCOM_QSPI)		+= spi-qcom-qspi.o
+ obj-$(CONFIG_SPI_QUP)			+= spi-qup.o
++obj-$(CONFIG_SPI_RDA)			+= spi-rda.o
+ obj-$(CONFIG_SPI_ROCKCHIP)		+= spi-rockchip.o
+ obj-$(CONFIG_SPI_ROCKCHIP_SFC)		+= spi-rockchip-sfc.o
+ obj-$(CONFIG_SPI_RB4XX)			+= spi-rb4xx.o
+diff --git a/drivers/spi/spi-rda.c b/drivers/spi/spi-rda.c
+new file mode 100644
+index 0000000..9c851a1
+--- /dev/null
++++ b/drivers/spi/spi-rda.c
+@@ -0,0 +1,326 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SPI controller driver for the RDA Micro RDA8810PL
++ *
++ * The controller has a FIFO of 16 frames in each direction and receives one
++ * frame for every frame it sends. The number of frames on the way is kept to
++ * what the receive FIFO can hold, so it cannot overflow.
++ *
++ * Its own chip select lines follow the state of the transmit FIFO and would
++ * be released in the middle of a message, so only GPIO chip selects are
++ * supported.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/jiffies.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/spi/spi.h>
++
++#define RDA_SPI_CTRL			0x00
++#define RDA_SPI_CTRL_ENABLE		BIT(0)
++#define RDA_SPI_CTRL_INPUT		BIT(4)
++#define RDA_SPI_CTRL_CPOL		BIT(5)
++#define RDA_SPI_CTRL_CLK_DELAY		GENMASK(7, 6)
++#define RDA_SPI_CTRL_DO_DELAY		GENMASK(9, 8)
++#define RDA_SPI_CTRL_DI_DELAY		GENMASK(11, 10)
++#define RDA_SPI_CTRL_CS_DELAY		GENMASK(13, 12)
++#define RDA_SPI_CTRL_FRAME_SIZE		GENMASK(20, 16)
++#define RDA_SPI_CTRL_INPUT_SEL		GENMASK(31, 30)
++#define RDA_SPI_INPUT_DIO		0
++#define RDA_SPI_INPUT_DI		1
++
++#define RDA_SPI_STATUS			0x04
++#define RDA_SPI_STATUS_ACTIVE		BIT(0)
++#define RDA_SPI_STATUS_ERRORS		GENMASK(11, 9)
++#define RDA_SPI_STATUS_RX_LEVEL		GENMASK(28, 24)
++#define RDA_SPI_STATUS_FLUSH		BIT(30)
++
++#define RDA_SPI_DATA			0x08
++
++#define RDA_SPI_CFG			0x0c
++#define RDA_SPI_CFG_CS_ACTIVE_LOW	GENMASK(3, 0)
++#define RDA_SPI_CFG_DIVIDER		GENMASK(25, 16)
++
++#define RDA_SPI_IRQ			0x1c
++#define RDA_SPI_IRQ_RX_THRESHOLD	BIT(3)
++#define RDA_SPI_IRQ_RX_LEVEL		GENMASK(8, 7)
++
++#define RDA_SPI_FIFO_SIZE		16
++#define RDA_SPI_DIVIDER_MAX		1023
++#define RDA_SPI_MAX_HZ			50000000
++
++/* Above this rate the interrupts would come faster than they are handled */
++#define RDA_SPI_IRQ_MAX_HZ		4000000
++/* Shorter transfers are not worth an interrupt */
++#define RDA_SPI_POLL_MAX_US		100
++#define RDA_SPI_STALL_MS		100
++
++struct rda_spi {
++	void __iomem *base;
++	struct clk *clk;
++	unsigned long clk_rate;
++
++	const u8 *tx;
++	u8 *rx;
++	unsigned int tx_left;
++	unsigned int rx_left;
++};
++
++/* Empty the receive FIFO and refill the transmit FIFO */
++static bool rda_spi_pump(struct rda_spi *rs)
++{
++	unsigned int level, room;
++	bool progress;
++	u8 val;
++
++	level = FIELD_GET(RDA_SPI_STATUS_RX_LEVEL,
++			  readl_relaxed(rs->base + RDA_SPI_STATUS));
++	level = min(level, rs->rx_left);
++	progress = level;
++
++	rs->rx_left -= level;
++	while (level--) {
++		val = readl_relaxed(rs->base + RDA_SPI_DATA);
++		if (rs->rx)
++			*rs->rx++ = val;
++	}
++
++	room = RDA_SPI_FIFO_SIZE - (rs->rx_left - rs->tx_left);
++	room = min(room, rs->tx_left);
++
++	rs->tx_left -= room;
++	while (room--)
++		writel_relaxed(rs->tx ? *rs->tx++ : 0, rs->base + RDA_SPI_DATA);
++
++	return progress;
++}
++
++/* The last clock edge comes after the last bit was sampled */
++static int rda_spi_wait_idle(struct rda_spi *rs)
++{
++	u32 val;
++
++	return readl_relaxed_poll_timeout_atomic(rs->base + RDA_SPI_STATUS, val,
++						 !(val & RDA_SPI_STATUS_ACTIVE),
++						 0, 1000);
++}
++
++static void rda_spi_irq_enable(struct rda_spi *rs)
++{
++	unsigned int level;
++
++	/* Half a FIFO at most, so that the other half keeps the bus busy */
++	if (rs->rx_left >= 8)
++		level = 2;
++	else if (rs->rx_left >= 4)
++		level = 1;
++	else
++		level = 0;
++
++	writel_relaxed(RDA_SPI_IRQ_RX_THRESHOLD |
++		       FIELD_PREP(RDA_SPI_IRQ_RX_LEVEL, level),
++		       rs->base + RDA_SPI_IRQ);
++}
++
++static irqreturn_t rda_spi_irq(int irq, void *data)
++{
++	struct spi_controller *host = data;
++	struct rda_spi *rs = spi_controller_get_devdata(host);
++
++	if (!readl_relaxed(rs->base + RDA_SPI_IRQ))
++		return IRQ_NONE;
++
++	rda_spi_pump(rs);
++
++	if (rs->rx_left) {
++		rda_spi_irq_enable(rs);
++		return IRQ_HANDLED;
++	}
++
++	writel(0, rs->base + RDA_SPI_IRQ);
++	if (rda_spi_wait_idle(rs))
++		host->cur_msg->status = -EIO;
++	spi_finalize_current_transfer(host);
++
++	return IRQ_HANDLED;
++}
++
++static int rda_spi_poll(struct rda_spi *rs)
++{
++	unsigned long stalled = jiffies + msecs_to_jiffies(RDA_SPI_STALL_MS);
++
++	while (rs->rx_left) {
++		if (rda_spi_pump(rs)) {
++			stalled = jiffies + msecs_to_jiffies(RDA_SPI_STALL_MS);
++			cond_resched();
++		} else if (time_after(jiffies, stalled)) {
++			return -ETIMEDOUT;
++		}
++	}
++
++	return rda_spi_wait_idle(rs);
++}
++
++static int rda_spi_transfer_one(struct spi_controller *host,
++				struct spi_device *spi,
++				struct spi_transfer *xfer)
++{
++	struct rda_spi *rs = spi_controller_get_devdata(host);
++	unsigned int div;
++	u64 us;
++
++	/* bit rate = clock / (2 * (divider + 1)) */
++	div = DIV_ROUND_UP(rs->clk_rate, 2 * xfer->speed_hz) - 1;
++	div = min_t(unsigned int, div, RDA_SPI_DIVIDER_MAX);
++	xfer->effective_speed_hz = rs->clk_rate / (2 * (div + 1));
++	writel_relaxed(RDA_SPI_CFG_CS_ACTIVE_LOW |
++		       FIELD_PREP(RDA_SPI_CFG_DIVIDER, div),
++		       rs->base + RDA_SPI_CFG);
++
++	rs->tx = xfer->tx_buf;
++	rs->rx = xfer->rx_buf;
++	rs->tx_left = xfer->len;
++	rs->rx_left = xfer->len;
++	rda_spi_pump(rs);
++
++	us = div_u64((u64)xfer->len * 8 * USEC_PER_SEC, xfer->effective_speed_hz);
++	if (xfer->effective_speed_hz > RDA_SPI_IRQ_MAX_HZ ||
++	    us <= RDA_SPI_POLL_MAX_US)
++		return rda_spi_poll(rs);
++
++	rda_spi_irq_enable(rs);
++
++	return 1;
++}
++
++static void rda_spi_reset_fifos(struct rda_spi *rs)
++{
++	writel(0, rs->base + RDA_SPI_IRQ);
++	writel(RDA_SPI_STATUS_FLUSH | RDA_SPI_STATUS_ERRORS,
++	       rs->base + RDA_SPI_STATUS);
++}
++
++/* Set the idle level of the clock before the chip is selected */
++static int rda_spi_prepare_message(struct spi_controller *host,
++				   struct spi_message *msg)
++{
++	struct rda_spi *rs = spi_controller_get_devdata(host);
++	u32 mode = msg->spi->mode;
++	u32 ctrl;
++
++	/*
++	 * The delays count half clock periods. The first clock edge comes
++	 * after one. Data changes on every second edge and is sampled on the
++	 * others: CPHA selects which of the two comes first.
++	 */
++	ctrl = RDA_SPI_CTRL_ENABLE | RDA_SPI_CTRL_INPUT |
++	       FIELD_PREP(RDA_SPI_CTRL_CLK_DELAY, 1) |
++	       FIELD_PREP(RDA_SPI_CTRL_DO_DELAY, mode & SPI_CPHA ? 1 : 0) |
++	       FIELD_PREP(RDA_SPI_CTRL_DI_DELAY, mode & SPI_CPHA ? 2 : 1) |
++	       FIELD_PREP(RDA_SPI_CTRL_FRAME_SIZE, 8 - 1) |
++	       FIELD_PREP(RDA_SPI_CTRL_INPUT_SEL, mode & SPI_LOOP ?
++			  RDA_SPI_INPUT_DIO : RDA_SPI_INPUT_DI);
++	if (mode & SPI_CPOL)
++		ctrl |= RDA_SPI_CTRL_CPOL;
++
++	rda_spi_reset_fifos(rs);
++	writel(ctrl, rs->base + RDA_SPI_CTRL);
++
++	return 0;
++}
++
++static void rda_spi_handle_err(struct spi_controller *host,
++			       struct spi_message *msg)
++{
++	rda_spi_reset_fifos(spi_controller_get_devdata(host));
++}
++
++static int rda_spi_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct reset_control *rst;
++	struct spi_controller *host;
++	struct rda_spi *rs;
++	int irq, ret;
++
++	host = devm_spi_alloc_host(dev, sizeof(*rs));
++	if (!host)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, host);
++	rs = spi_controller_get_devdata(host);
++
++	rs->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rs->base))
++		return PTR_ERR(rs->base);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	rs->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(rs->clk))
++		return dev_err_probe(dev, PTR_ERR(rs->clk), "no clock\n");
++	rs->clk_rate = clk_get_rate(rs->clk);
++	if (!rs->clk_rate)
++		return dev_err_probe(dev, -EINVAL, "clock has no rate\n");
++
++	rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(rst))
++		return dev_err_probe(dev, PTR_ERR(rst), "no reset\n");
++	ret = reset_control_assert(rst);
++	if (ret)
++		return ret;
++	udelay(10);
++	ret = reset_control_deassert(rst);
++	if (ret)
++		return ret;
++
++	writel(0, rs->base + RDA_SPI_CTRL);
++	rda_spi_reset_fifos(rs);
++
++	ret = devm_request_irq(dev, irq, rda_spi_irq, 0, dev_name(dev), host);
++	if (ret)
++		return ret;
++
++	host->dev.of_node = dev->of_node;
++	host->mode_bits = SPI_CPOL | SPI_CPHA | SPI_CS_HIGH | SPI_LOOP;
++	host->bits_per_word_mask = SPI_BPW_MASK(8);
++	host->min_speed_hz = DIV_ROUND_UP(rs->clk_rate,
++					  2 * (RDA_SPI_DIVIDER_MAX + 1));
++	host->max_speed_hz = min_t(unsigned long, rs->clk_rate / 2,
++				   RDA_SPI_MAX_HZ);
++	host->use_gpio_descriptors = true;
++	host->prepare_message = rda_spi_prepare_message;
++	host->transfer_one = rda_spi_transfer_one;
++	host->handle_err = rda_spi_handle_err;
++
++	return devm_spi_register_controller(dev, host);
++}
++
++static const struct of_device_id rda_spi_of_match[] = {
++	{ .compatible = "rda,8810pl-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_spi_of_match);
++
++static struct platform_driver rda_spi_driver = {
++	.probe = rda_spi_probe,
++	.driver = {
++		.name = "rda-spi",
++		.of_match_table = rda_spi_of_match,
++	},
++};
++module_platform_driver(rda_spi_driver);
++
++MODULE_DESCRIPTION("RDA8810PL SPI controller driver");
++MODULE_LICENSE("GPL");
