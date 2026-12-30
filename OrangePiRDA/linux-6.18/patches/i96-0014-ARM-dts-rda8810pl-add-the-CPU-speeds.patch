@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 15:52:07 +0200
+Subject: [PATCH] ARM: dts: rda8810pl: add the CPU speeds
+
+These are the four speeds of the vendor kernel. It uses the same voltage for
+all of them.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi | 26 +++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+index 0d6b172..89e426d 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
++++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+@@ -24,6 +24,32 @@ cpu@0 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a5";
+ 			reg = <0x0>;
++			clocks = <&ap_syscon CLK_CPU>;
++			operating-points-v2 = <&cpu_opp_table>;
++		};
++	};
++
++	/* The speeds of the vendor kernel, which uses one voltage for all */
++	cpu_opp_table: opp-table-cpu {
++		compatible = "operating-points-v2";
++		opp-329333333 {
++			opp-hz = /bits/ 64 <329333333>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-395200000 {
++			opp-hz = /bits/ 64 <395200000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-494000000 {
++			opp-hz = /bits/ 64 <494000000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-988000000 {
++			opp-hz = /bits/ 64 <988000000>;
++			clock-latency-ns = <300000>;
+ 		};
+ 	};
+ 

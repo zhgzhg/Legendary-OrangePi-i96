@@ -1,0 +1,34 @@
+gpio: rda: Make direction register unreadable
+
+The register doesn't like to be read and would cause all the input
+to be switched to output.
+
+This causes the SD Card Detect GPIO to misbehaves in the OS and/or
+may cause hardware to malfunction.
+
+Backported to 6.6 (bgpio_init() call style; upstream 6.17 uses
+gpio_generic_chip_init() with a config struct).
+
+Signed-off-by: Dang Huynh <dang.huynh@mainlining.org>
+
+Upstream-Status: Submitted [https://lore.kernel.org/all/20250919-rda8810pl-mmc-v1-9-d4f08a05ba4d@mainlining.org/]
+
+[Adapted to Linux 6.18]
+---
+ drivers/gpio/gpio-rda.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpio/gpio-rda.c b/drivers/gpio/gpio-rda.c
+index 1a965318b15e500bc3d0b2630dbda822c66d219c..7b43f290578d04424196b623cde7a79bdbef87aa 100644
+--- a/drivers/gpio/gpio-rda.c
++++ b/drivers/gpio/gpio-rda.c
+@@ -245,7 +245,8 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 		.clr = rda_gpio->base + RDA_GPIO_CLR,
+ 		.dirout = rda_gpio->base + RDA_GPIO_OEN_SET_OUT,
+ 		.dirin = rda_gpio->base + RDA_GPIO_OEN_SET_IN,
+-		.flags = GPIO_GENERIC_READ_OUTPUT_REG_SET,
++		.flags = GPIO_GENERIC_READ_OUTPUT_REG_SET |
++			 GPIO_GENERIC_UNREADABLE_REG_DIR,
+ 	};
+ 
+ 	ret = gpio_generic_chip_init(&rda_gpio->chip, &config);

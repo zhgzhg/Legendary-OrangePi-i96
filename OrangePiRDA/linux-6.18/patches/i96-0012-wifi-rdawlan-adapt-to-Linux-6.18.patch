@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 15:04:55 +0200
+Subject: [PATCH] wifi: rdawlan: adapt to Linux 6.18
+
+- cfg80211: set_wiphy_params, set_tx_power and get_tx_power are passed the
+  index of the radio, get_tx_power also the link, and change_beacon gets a
+  struct cfg80211_ap_update
+- del_timer(), del_timer_sync() and from_timer() are now timer_delete(),
+  timer_delete_sync() and timer_container_of()
+- strlcpy() is gone, use strscpy()
+- asm/unaligned.h moved to linux/unaligned.h
+- net/lib80211.h is gone; the driver did not need it
+---
+ .../net/wireless/rdaw80211/include/linuxver.h |  4 --
+ .../wireless/rdaw80211/include/wland_utils.h  |  2 +-
+ .../wireless/rdaw80211/rdawlan/wland_btcoex.c |  6 +--
+ .../wireless/rdaw80211/rdawlan/wland_bus.c    |  2 +-
+ .../rdaw80211/rdawlan/wland_cfg80211.c        | 42 ++++++++++---------
+ .../wireless/rdaw80211/rdawlan/wland_fweh.c   |  2 +-
+ .../wireless/rdaw80211/rdawlan/wland_fwsmgr.c |  2 +-
+ .../wireless/rdaw80211/rdawlan/wland_linux.c  |  4 +-
+ .../wireless/rdaw80211/rdawlan/wland_sdio.c   |  6 +--
+ .../wireless/rdaw80211/rdawlan/wland_sdmmc.c  |  2 +-
+ 10 files changed, 35 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/include/linuxver.h b/drivers/net/wireless/rdaw80211/include/linuxver.h
+index 724b351..76771c4 100644
+--- a/drivers/net/wireless/rdaw80211/include/linuxver.h
++++ b/drivers/net/wireless/rdaw80211/include/linuxver.h
+@@ -106,10 +106,6 @@
+ #include <linux/sched.h>
+ #endif
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29)
+-#include <net/lib80211.h>
+-#endif
+-
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29)
+ #include <linux/ieee80211.h>
+ #else
+diff --git a/drivers/net/wireless/rdaw80211/include/wland_utils.h b/drivers/net/wireless/rdaw80211/include/wland_utils.h
+index bdbc7dd..dd9175c 100644
+--- a/drivers/net/wireless/rdaw80211/include/wland_utils.h
++++ b/drivers/net/wireless/rdaw80211/include/wland_utils.h
+@@ -167,7 +167,7 @@ static inline void wland_del_timer(struct wland_drv_timer *timer)
+ {
+ 	if(!timer->timer_is_canceled)
+ 	{
+-		del_timer(&timer->tl);
++		timer_delete(&timer->tl);
+ 		timer->timer_is_canceled = true;
+ 	}
+ }
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_btcoex.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_btcoex.c
+index bcf6ac8..383730a 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_btcoex.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_btcoex.c
+@@ -309,7 +309,7 @@ static void wland_btcoex_handler(struct work_struct *work)
+ 		btci->timer_on = false;
+ 		if (timer_pending(&btci->timer)) {
+ 			WLAND_DBG(DEFAULT, TRACE, "Del timer btci->timer\n");
+-			del_timer_sync(&btci->timer);
++			timer_delete_sync(&btci->timer);
+ 		}
+ 	}
+ 
+@@ -429,7 +429,7 @@ void wland_btcoex_detach(struct wland_cfg80211_info *cfg)
+ 		if (timer_pending(&cfg->btcoex->timer)) {
+ 			WLAND_DBG(DEFAULT, TRACE,
+ 				"del timer cfg->btcoex->timer\n");
+-			del_timer_sync(&cfg->btcoex->timer);
++			timer_delete_sync(&cfg->btcoex->timer);
+ 		}
+ 	}
+ 
+@@ -472,7 +472,7 @@ static void wland_btcoex_dhcp_end(struct wland_btcoex_info *btci)
+ 		btci->timer_on = false;
+ 		if (timer_pending(&btci->timer)) {
+ 			WLAND_DBG(DEFAULT, TRACE, "Del timer btci->timer\n");
+-			del_timer_sync(&btci->timer);
++			timer_delete_sync(&btci->timer);
+ 		}
+ 
+ 		/*
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c
+index 3011161..2d1d213 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c
+@@ -35,7 +35,7 @@
+ #include <linux/module.h>
+ #include <linux/debugfs.h>
+ #include <linux/vmalloc.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <net/cfg80211.h>
+ #include <net/rtnetlink.h>
+ 
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+index 0776cda..cbb6d79 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+@@ -566,7 +566,7 @@ s32 wland_notify_escan_complete(struct wland_cfg80211_info * cfg,
+ 	cfg->scan_request = NULL;
+ 
+ 	if (timer_pending(&cfg->scan_timeout))
+-		del_timer_sync(&cfg->scan_timeout);
++		timer_delete_sync(&cfg->scan_timeout);
+ 
+ 	if (fw_abort) {
+ 		/*
+@@ -906,7 +906,7 @@ static s32 wland_cfg80211_scan(struct wiphy *wiphy,
+ 		if (err < 0) {
+ 			clear_bit(SCAN_STATUS_BUSY, &cfg->scan_status);
+ 			if (timer_pending(&cfg->scan_timeout))
+-				del_timer_sync(&cfg->scan_timeout);
++				timer_delete_sync(&cfg->scan_timeout);
+ 			cfg->scan_request = NULL;
+ 			return err;
+ 		}
+@@ -933,7 +933,7 @@ static s32 wland_cfg80211_scan(struct wiphy *wiphy,
+ 		//goto scan_out;
+ 		clear_bit(SCAN_STATUS_BUSY, &cfg->scan_status);
+ 		if (timer_pending(&cfg->scan_timeout))
+-			del_timer_sync(&cfg->scan_timeout);
++			timer_delete_sync(&cfg->scan_timeout);
+ 		cfg->scan_request = NULL;
+ 		return err;
+ 	}
+@@ -943,7 +943,8 @@ static s32 wland_cfg80211_scan(struct wiphy *wiphy,
+ 	return 0;
+ }
+ 
+-static s32 wland_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed)
++static s32 wland_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
++	u32 changed)
+ {
+ 	struct wland_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+ 	struct net_device *ndev = cfg_to_ndev(cfg);
+@@ -1283,7 +1284,7 @@ static s32 wland_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
+ 	set_bit(VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+ 
+ 	if (timer_pending(&conn_info->connect_restorework_timeout)) {
+-		del_timer_sync(&conn_info->connect_restorework_timeout);
++		timer_delete_sync(&conn_info->connect_restorework_timeout);
+ 		WLAND_DBG(CFG80211, TRACE, "###### delete connect restorework timer\n");
+ 	}
+ 
+@@ -1558,7 +1559,7 @@ static s32 wland_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
+ 			err);
+ 		clear_bit(VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+ 		if (timer_pending(&conn_info->timer)) {
+-			del_timer_sync(&conn_info->timer);
++			timer_delete_sync(&conn_info->timer);
+ 			WLAND_DBG(CFG80211, TRACE,
+ 				"###### delete conn_info->timer\n");
+ 		}
+@@ -1592,14 +1593,14 @@ static s32 wland_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *nde
+ 
+ 	cancel_work_sync(&conn_info->work);
+ 	if (timer_pending(&conn_info->timer)) {
+-		del_timer_sync(&conn_info->timer);
++		timer_delete_sync(&conn_info->timer);
+ 		msleep(2000);
+ 		WLAND_DBG(CFG80211, DEBUG, "###### delete conn_info->timer\n");
+ 	}
+ 	clear_bit(VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+ 
+ 	if (timer_pending(&conn_info->connect_restorework_timeout)) {
+-		del_timer_sync(&conn_info->connect_restorework_timeout);
++		timer_delete_sync(&conn_info->connect_restorework_timeout);
+ 		WLAND_DBG(CFG80211, DEBUG, "###### delete connect restoreworktimer\n");
+ 	}
+ 
+@@ -1617,7 +1618,7 @@ static s32 wland_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *nde
+ 
+ static s32 wland_cfg80211_set_tx_power(struct wiphy *wiphy,
+ #if    LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-	struct wireless_dev *wdev,
++	struct wireless_dev *wdev, int radio_idx,
+ #endif				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+ 	enum nl80211_tx_power_setting type, s32 mbm)
+ {
+@@ -1683,7 +1684,7 @@ static s32 wland_cfg80211_set_tx_power(struct wiphy *wiphy,
+ 
+ static s32 wland_cfg80211_get_tx_power(struct wiphy *wiphy,
+ #if    LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-	struct wireless_dev *wdev,
++	struct wireless_dev *wdev, int radio_idx, unsigned int link_id,
+ #endif				/* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+ 	s32 * dbm)
+ {
+@@ -2580,7 +2581,7 @@ void wland_abort_scanning(struct wland_cfg80211_info *cfg)
+ 
+ 	if (timer_pending(&cfg->scan_timeout)) {
+ 		WLAND_DBG(CFG80211, TRACE, "del timer scan_timerout\n");
+-		del_timer_sync(&cfg->scan_timeout);
++		timer_delete_sync(&cfg->scan_timeout);
+ 	}
+ 
+ 	cancel_work_sync(&cfg->scan_report_work);
+@@ -2612,7 +2613,7 @@ static void wland_cfg80211_scan_report_worker(struct work_struct *work)
+ static void wland_scan_timeout(struct timer_list *t)
+ {
+ 	struct wland_cfg80211_info *cfg =
+-		from_timer(cfg, t, scan_timeout);
++		timer_container_of(cfg, t, scan_timeout);
+ 	struct wland_event_msg event;
+ 
+ 	memset(&event, '\0', sizeof(struct wland_event_msg));
+@@ -2644,7 +2645,7 @@ static s32 wland_wakeup_connect_worker(struct wland_cfg80211_connect_info
+ static void wland_connect_timer(struct timer_list *t)
+ {
+ 	struct wland_cfg80211_connect_info *conn_info =
+-		from_timer(conn_info, t, timer);
++		timer_container_of(conn_info, t, timer);
+ 	struct wland_cfg80211_info *cfg =
+ 		container_of(conn_info, struct wland_cfg80211_info, conn_info);
+ 	struct net_device *ndev = cfg_to_ndev(cfg);
+@@ -2711,7 +2712,7 @@ static void wland_cfg80211_connect_worker(struct work_struct *work)
+ static void wland_connect_restorework_timeout(struct timer_list *t)
+ {
+ 	struct wland_cfg80211_connect_info *conn_info =
+-		from_timer(conn_info, t, connect_restorework_timeout);
++		timer_container_of(conn_info, t, connect_restorework_timeout);
+ 
+ 	WLAND_DBG(CFG80211, TRACE, "restorework timer expired\n");
+ 	schedule_work(&conn_info->connect_restorework_timeout_work);
+@@ -2726,7 +2727,7 @@ static void wland_cfg80211_connect_restorework_timeout_worker(struct work_struct
+ 
+ 	WLAND_DBG(CFG80211, DEBUG, "Enter\n");
+ 	if (timer_pending(&conn_info->connect_restorework_timeout)) {
+-		del_timer_sync(&conn_info->connect_restorework_timeout);
++		timer_delete_sync(&conn_info->connect_restorework_timeout);
+ 		WLAND_DBG(CFG80211, TRACE, "###### delete connect restoreworktimer\n");
+ 	}
+ 
+@@ -2774,11 +2775,11 @@ static s32 wland_deinit_connect_info(struct wland_cfg80211_info *cfg)
+ 	WLAND_DBG(CFG80211, DEBUG, "Enter\n");
+ 
+ 	if (timer_pending(&conn_info->timer)) {
+-		del_timer_sync(&conn_info->timer);
++		timer_delete_sync(&conn_info->timer);
+ 		WLAND_DBG(CFG80211, TRACE, "###### delete conn_info->timer\n");
+ 	}
+ 	if (timer_pending(&conn_info->connect_restorework_timeout)) {
+-		del_timer_sync(&conn_info->connect_restorework_timeout);
++		timer_delete_sync(&conn_info->connect_restorework_timeout);
+ 		WLAND_DBG(CFG80211, TRACE, "###### delete conn_info->connect_restorework_timeout\n");
+ 	}
+ 	cancel_work_sync(&conn_info->work);
+@@ -4626,8 +4627,9 @@ static int wland_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
+ }
+ 
+ static s32 wland_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *ndev,
+-	struct cfg80211_beacon_data *info)
++	struct cfg80211_ap_update *update)
+ {
++	struct cfg80211_beacon_data *info = &update->beacon;
+ 	s32 err = 0;
+ 	struct wland_if *ifp = netdev_priv(ndev);
+ 
+@@ -5780,7 +5782,7 @@ static s32 notify_connect_status(struct wland_if *ifp,
+ 
+ 	cancel_work_sync(&conn_info->work);
+ 	if (timer_pending(&conn_info->timer)) {
+-		del_timer_sync(&conn_info->timer);
++		timer_delete_sync(&conn_info->timer);
+ 		WLAND_DBG(CFG80211, TRACE, "###### delete conn_info->timer\n");
+ 	}
+ 
+@@ -5869,7 +5871,7 @@ static s32 notify_connect_status(struct wland_if *ifp,
+ 			ifp->vif->mode, (u32) ifp->vif->sme_state);
+ 
+ 		if (timer_pending(&conn_info->connect_restorework_timeout)) {
+-			del_timer_sync(&conn_info->connect_restorework_timeout);
++			timer_delete_sync(&conn_info->connect_restorework_timeout);
+ 			WLAND_DBG(CFG80211, TRACE, "###### delete connect restorework timer\n");
+ 		}
+ 
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c
+index 919dd29..e69af83 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c
+@@ -375,7 +375,7 @@ static int assoc_helper_secinfo(struct wlan_private *priv,
+ void wland_timer_handler(struct timer_list *t)
+ {
+ #if 0
+-	struct wland_drv_timer *timer = from_timer(timer, t, tl);
++	struct wland_drv_timer *timer = timer_container_of(timer, t, tl);
+ 
+ 	if (timer->func) {
+ 		timer->func(timer->data);
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_fwsmgr.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_fwsmgr.c
+index 703bc9a..94526fe 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_fwsmgr.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_fwsmgr.c
+@@ -111,7 +111,7 @@ static void fws_macdesc_set_name(struct wland_fws_info *fws,
+ 	struct wland_mac_descriptor *desc)
+ {
+ 	if (desc == &fws->desc.other)
+-		strlcpy(desc->name, "MAC-OTHER", sizeof(desc->name));
++		strscpy(desc->name, "MAC-OTHER", sizeof(desc->name));
+ 	else if (desc->mac_handle)
+ 		scnprintf(desc->name, sizeof(desc->name), "MAC-%d:%d",
+ 			desc->mac_handle, desc->interface_id);
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+index 596bac9..c1ab39c 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+@@ -315,9 +315,9 @@ static void ethtool_get_drvinfo(struct net_device *ndev,
+ 	struct wland_if *ifp = netdev_priv(ndev);
+ 	struct wland_private *drvr = ifp->drvr;
+ 
+-	strlcpy(info->driver, KBUILD_MODNAME, sizeof(info->driver));
++	strscpy(info->driver, KBUILD_MODNAME, sizeof(info->driver));
+ 	snprintf(info->version, sizeof(info->version), "%d", drvr->drv_version);
+-	strlcpy(info->bus_info, dev_name(drvr->bus_if->dev),
++	strscpy(info->bus_info, dev_name(drvr->bus_if->dev),
+ 		sizeof(info->bus_info));
+ }
+ 
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
+index 0c6d938..2b69571 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
+@@ -37,7 +37,7 @@
+ #include <linux/module.h>
+ #include <linux/debugfs.h>
+ #include <linux/vmalloc.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <net/cfg80211.h>
+ #include <net/rtnetlink.h>
+ 
+@@ -1344,7 +1344,7 @@ static int wland_sdio_watchdog_thread(void *data)
+ 
+ static void wland_bus_watchdog(struct timer_list *t)
+ {
+-	struct wland_sdio *bus = from_timer(bus, t, timer);
++	struct wland_sdio *bus = timer_container_of(bus, t, timer);
+ 
+ 	WLAND_DBG(BUS, TRACE, "=======*****=====>Enter\n");
+ 
+@@ -1610,7 +1610,7 @@ void wland_sdio_wd_timer(struct wland_sdio *bus, uint wdtick)
+ 	if (!wdtick) {
+ 		if (timer_pending(&bus->timer)) {
+ 			WLAND_DBG(BUS, TRACE, "delete timer bus->timer!\n");
+-			del_timer_sync(&bus->timer);
++			timer_delete_sync(&bus->timer);
+ 		}
+ 		bus->wd_timer_valid = false;
+ 		dhd_os_spin_unlock(bus, flags);
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c
+index a182272..8f2071e 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c
+@@ -44,7 +44,7 @@
+ #include <linux/module.h>
+ #include <linux/debugfs.h>
+ #include <linux/vmalloc.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <net/cfg80211.h>
+ #include <net/rtnetlink.h>
+ 

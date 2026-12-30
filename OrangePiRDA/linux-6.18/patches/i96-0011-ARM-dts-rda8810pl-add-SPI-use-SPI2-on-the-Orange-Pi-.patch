@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 14:39:30 +0200
+Subject: [PATCH] ARM: dts: rda8810pl: add SPI, use SPI2 on the Orange Pi i96
+
+SPI2 is the SPI port of the 40-pin header. U-Boot leaves its pins in GPIO
+mode, so describe the register that selects their function. It has one bit
+per pin, which pinctrl-single can handle.
+
+SPI3 is left out: it is wider and not wired up on this board.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../dts/unisoc/rda8810pl-orangepi-i96.dts     | 23 ++++++++++++
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi       | 37 +++++++++++++++++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 397a598..9b55cc9 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -17,6 +17,7 @@ aliases {
+ 		serial0 = &uart2;
+ 		serial1 = &uart1;
+ 		serial2 = &uart3;
++		spi0 = &spi2;
+ 	};
+ 
+ 	chosen {
+@@ -172,6 +173,28 @@ &usb {
+ 	status = "okay";
+ };
+ 
++/*
++ * SPI0 on the 40-pin header: SCLK on pin 8, DIN on 10, CS on 12 and DOUT on
++ * 14. The levels are those of V_PAD on pin 35: 2.8 V (measured 2.89 V), not
++ * the 1.8 V of the 96Boards standard.
++ */
++&spi2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi2_pins>;
++	cs-gpios = <&gpioa 6 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	/*
++	 * Not this chip, but whatever is connected to the header. The name
++	 * is only there to get /dev/spidev0.0: the driver refuses "spidev".
++	 */
++	spidev@0 {
++		compatible = "rohm,dh2228fv";
++		reg = <0>;
++		spi-max-frequency = <20000000>;
++	};
++};
++
+ &uart1 {
+ 	status = "okay";
+ 	clocks = <&uart_clk>;
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+index cd3d426..0d6b172 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
++++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+@@ -78,6 +78,21 @@ gpioc: gpioc@1a08000 {
+ 			#gpio-cells = <2>;
+ 			ngpios = <32>;
+ 		};
++
++		/* One bit per pin of GPIO bank A: 1 for GPIO, 0 for SPI etc. */
++		pinmux_a: pinmux@1a0900c {
++			compatible = "pinctrl-single";
++			reg = <0x1a0900c 0x4>;
++			#pinctrl-cells = <2>;
++			pinctrl-single,bit-per-mux;
++			pinctrl-single,register-width = <32>;
++			pinctrl-single,function-mask = <0x1>;
++
++			/* CLK, DIO (MOSI) and DI (MISO) on GPIO_A2, A3 and A4 */
++			spi2_pins: spi2-pins {
++				pinctrl-single,bits = <0x0 0x0 0x1c>;
++			};
++		};
+ 	};
+ 
+ 	usb: usb@20400000 {
+@@ -242,6 +257,28 @@ uart2: serial@10000 {
+ 			status = "disabled";
+ 		};
+ 
++		spi1: spi@20000 {
++			compatible = "rda,8810pl-spi";
++			reg = <0x20000 0x1000>;
++			interrupts = <6 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ap_syscon CLK_APB2>;
++			resets = <&ap_syscon RST_APB2_SPI1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		spi2: spi@30000 {
++			compatible = "rda,8810pl-spi";
++			reg = <0x30000 0x1000>;
++			interrupts = <7 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ap_syscon CLK_APB2>;
++			resets = <&ap_syscon RST_APB2_SPI2>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		uart3: serial@90000 {
+ 			compatible = "rda,8810pl-uart";
+ 			reg = <0x90000 0x1000>;
