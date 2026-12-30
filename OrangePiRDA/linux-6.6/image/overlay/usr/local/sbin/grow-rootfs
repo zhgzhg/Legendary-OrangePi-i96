@@ -1,0 +1,9 @@
+#!/bin/sh
+# Grow the root partition and its filesystem to the end of the card
+set -e
+part=$(basename "$(readlink -f "/sys/dev/block/$(mountpoint -d /)")")
+disk=$(basename "$(dirname "$(readlink -f "/sys/class/block/$part")")")
+num=$(cat "/sys/class/block/$part/partition")
+echo ', +' | sfdisk --no-reread --no-tell-kernel -N "$num" "/dev/$disk"
+partx -u --nr "$num" "/dev/$disk"
+resize2fs "/dev/$part"

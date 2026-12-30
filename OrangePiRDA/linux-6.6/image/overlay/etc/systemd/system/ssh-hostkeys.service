@@ -1,0 +1,13 @@
+# Debian's sshd-keygen.service only runs when systemd sees a first boot, which
+# an image with an empty /etc/machine-id is not
+[Unit]
+Description=Create this board's SSH host keys
+Before=ssh.service
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=ssh.service
