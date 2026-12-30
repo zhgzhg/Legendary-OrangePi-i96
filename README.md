@@ -102,6 +102,7 @@ It runs OrangePi_Build's "Build Release Image" steps for the i96 with Debian Bul
 <br>
 
 <h2>Version History</h2>
+Changes after V1.38, such as the ongoing work on Debian 13 and Linux 6.18, are tracked in <a href="CHANGELOG.md">CHANGELOG.md</a>.<br>
 <ol>
   <li>October 26th 2026 - V1.38 - Add SR9700 / QF9700 USB Ethernet driver, fix USB port when a device is plugged in at boot, build release images and kernels with GitHub Actions, switch Debian 11 to Freexian's Extended LTS repository</li>
   <li>March 22nd 2023 - V1.37 - Update packages, add fixed version of serial adapter driver (thanks Nyanna, <a href="https://github.com/TheRemote/Legendary-OrangePi-i96/pull/6">PR #6</a>)</li>
