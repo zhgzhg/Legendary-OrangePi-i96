@@ -20,6 +20,7 @@ A second system next to the Debian 11 releases: Debian 13 with Linux 6.18, in [`
 - Linux 6.18: the three green LEDs as `green:led2`, `green:led3` and `green:led5`, and the general purpose outputs.
 - The layout and the voltage (2.8 V) of the 40-pin header, with a warning about the wrong pinout picture on orangepi.org.
 - `tools/regdump.py`, which prints hardware registers for debugging.
+- Tools that measure the crystal's error, pauses of WiFi and Bluetooth, and Bluetooth's speed, with a [description](OrangePiRDA/linux-6.18/tools/MEASURING.md) of the method and the results.
 - This changelog.
 
 ### Changed

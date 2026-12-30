@@ -25,6 +25,7 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 - `boot/boot.cmd`: the script for the vendor's U-Boot
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
+- `tools/MEASURING.md`: how the clock, WiFi and Bluetooth were measured, with the tools for it
 
 ## Building
 
@@ -62,7 +63,7 @@ A connected speaker is the ALSA device `bluealsa`:
     aplay -D bluealsa sound.wav
     bluealsa-cli list-pcms                                  # then: bluealsa-cli volume PCM 80
 
-WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed while a Bluetooth device is connected but silent, and still reaches 50 to 100 kB/s while music plays. When WiFi data arrives in bursts, the music can pause for 0.2 to 0.6 seconds. Internet radio over WiFi does this every few seconds, over USB Ethernet it does not.
+WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed while a Bluetooth device is connected but silent, and reaches about 60 kB/s while music plays. When WiFi data arrives in bursts, the music can pause for 0.2 to 0.6 seconds. Internet radio over WiFi does this every few seconds, over USB Ethernet it does not.
 
 The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time.
 

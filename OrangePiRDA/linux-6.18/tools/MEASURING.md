@@ -1,0 +1,72 @@
+# How the clock, WiFi and Bluetooth were measured
+
+These tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
+
+| Tool | Measures |
+|---|---|
+| `clock_ppm.py` | how fast or slow the crystal runs |
+| `radio_watch.py` | every pause of WiFi and Bluetooth, and WiFi's delay and speed |
+| `bt_speed.py` | how fast and how evenly Bluetooth sends |
+| `bt_split.py` | shows and changes how WiFi and Bluetooth share the radio |
+
+## The crystal
+
+All clocks of the board, including the radio, come from one 26 MHz crystal. WiFi and Bluetooth allow an error of 20 ppm (parts per million). 1 ppm is 0.086 seconds a day.
+
+`clock_ppm.py` asks three public time servers for the time, waits, and asks again. It compares the difference with `CLOCK_MONOTONIC_RAW`, the kernel's clock that time synchronisation does not correct. A minus sign means that the board's clock is slow.
+
+The error comes from the way to the server: 5 ms of uncertainty are 17 ppm in 5 minutes, but 1.4 ppm in an hour. The tool prints this limit. Servers that agree with each other are a good sign that the real error is much smaller. Use the wired network, and do not load it meanwhile.
+
+    python3 clock_ppm.py -t 600
+
+| `trim` | 41 | 61 | 90 | 110 | 127 |
+|---|---|---|---|---|---|
+| Error | -65.6 ppm | -53.5 ppm | -33.9 ppm | -18.6 ppm | -4.0 ppm |
+
+61 is the modem firmware's value when it finds no calibration data, 127 is the highest. To find the value for your board, write it to `trim` (see the [README](../README.md#clock)), measure, and put the best one into the device tree as `rda,trim`.
+
+## WiFi
+
+`radio_watch.py` pings the router 10 times per second and lists the times without an answer. It also lists network searches, and moments in which the whole system stood still, because both look like a bad connection.
+
+    sudo python3 radio_watch.py -t 120
+
+This is how the regular WiFi pauses were found. Nearly all lost packets were in gaps of 1.45 seconds, 32 seconds apart, and each gap began with a search for networks:
+
+       3.21 s  no WiFi answer for 1445 ms
+       3.32 s  WiFi: scan started
+
+Without a search, and without Bluetooth, no packet was lost, and an answer took 4 to 6 ms on average.
+
+During a download the pings wait in the router's queue. With music and a download at the same time they took 5 seconds, so the pauses listed then say little about the radio.
+
+## Bluetooth
+
+While music plays, `radio_watch.py` also shows how evenly Bluetooth sends. The chip reports each packet that the other device has received, so a pause in these reports is a pause on the air. Music in the usual quality (SBC, 44.1 kHz) is a steady 165 packets per second. A speaker's own buffer hides short pauses.
+
+`bt_speed.py ADDRESS` measures the highest speed in one direction. The music must be stopped for it.
+
+WiFi and Bluetooth take turns on one antenna. `bt_split.py` changes the length of the turns while everything runs. The turns are in slots of 625 µs, Bluetooth first:
+
+| Turns with data | Bluetooth's highest speed | Typical longest pause | WiFi download while music plays |
+|---|---|---|---|
+| 112/160 (RDA) | 44 kB/s | 110 ms, all the time | not measured |
+| 224/16 | 88 kB/s | 40 ms | almost nothing |
+| 96/96 | 55 kB/s | 76 ms | 50 to 180 kB/s |
+| 64/64 | 59 kB/s | 54 ms | 55 to 100 kB/s |
+| 64/48 | 66 kB/s | 55 ms | 40 kB/s |
+| **48/48** | 63 kB/s | 49 ms | 64 kB/s |
+
+The pauses are those at the highest speed. A single pause of up to 200 ms can happen with every setting.
+
+Music needs 44 kB/s. 48/48 was chosen because of a second test: WiFi data that arrives in bursts, as from an internet radio station, can stop Bluetooth for 0.2 to 0.6 seconds. In 70 seconds this happened 6 times with 48/48 and 14 times with 64/64. The reason is not known. WiFi's power saving, the player and the WiFi firmware's own settings for Bluetooth (`WID_PTA_PARAMETER`) make no difference.
+
+The turns without data are 16/48. With them, WiFi reached about 550 kB/s next to a silent speaker, as much as without Bluetooth.
+
+## What led to wrong results
+
+- **One measurement per setting.** WiFi's speed changes by a factor of two from one moment to the next. Switch between the settings several times (A, B, A, B) and compare the averages.
+- **A phone as the other side.** It shares its own radio between WiFi and Bluetooth, and added pauses of 70 ms to every result. A speaker does not.
+- **A distant server.** Over one WiFi network, a server on another continent sent less than 10 kB/s even without Bluetooth. Check each server without Bluetooth first.
+- **Downloads of a few seconds.** Much of that time is the slow start of the connection. Read the interface's counters over a longer time instead, as `radio_watch.py` does.
+- **Switching the chip off while a device is connected.** Some devices then end the next connection after about 20 seconds. Disconnect first.
