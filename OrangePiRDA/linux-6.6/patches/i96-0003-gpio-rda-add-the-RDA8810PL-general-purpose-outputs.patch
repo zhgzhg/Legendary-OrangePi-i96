@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 10:14:46 +0200
+Subject: [PATCH] gpio: rda: add the RDA8810PL general purpose outputs
+
+Five output-only lines next to GPIO bank A. One of them drives the USB ID
+pin on the Orange Pi i96.
+---
+ drivers/gpio/Makefile       |  2 +-
+ drivers/gpio/gpio-rda-gpo.c | 58 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/gpio/gpio-rda-gpo.c
+
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index eb73b5d..70cb55e 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -132,7 +132,7 @@ obj-$(CONFIG_GPIO_PXA)			+= gpio-pxa.o
+ obj-$(CONFIG_GPIO_RASPBERRYPI_EXP)	+= gpio-raspberrypi-exp.o
+ obj-$(CONFIG_GPIO_RC5T583)		+= gpio-rc5t583.o
+ obj-$(CONFIG_GPIO_RCAR)			+= gpio-rcar.o
+-obj-$(CONFIG_GPIO_RDA)			+= gpio-rda.o
++obj-$(CONFIG_GPIO_RDA)			+= gpio-rda.o gpio-rda-gpo.o
+ obj-$(CONFIG_GPIO_RDC321X)		+= gpio-rdc321x.o
+ obj-$(CONFIG_GPIO_REALTEK_OTTO)		+= gpio-realtek-otto.o
+ obj-$(CONFIG_GPIO_REG)			+= gpio-reg.o
+diff --git a/drivers/gpio/gpio-rda-gpo.c b/drivers/gpio/gpio-rda-gpo.c
+new file mode 100644
+index 0000000..50c687a
+--- /dev/null
++++ b/drivers/gpio/gpio-rda-gpo.c
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * RDA Micro RDA8810PL general purpose outputs
++ *
++ * Five output-only lines that share the register page of GPIO bank A.
++ * Writing ones to the first register sets lines, writing ones to the second
++ * clears them, and both read back the current output state.
++ */
++
++#include <linux/gpio/driver.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#define RDA_GPO_SET	0x0
++#define RDA_GPO_CLR	0x4
++#define RDA_GPO_NR	5
++
++static int rda_gpo_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct gpio_chip *gc;
++	void __iomem *base;
++	int ret;
++
++	gc = devm_kzalloc(dev, sizeof(*gc), GFP_KERNEL);
++	if (!gc)
++		return -ENOMEM;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	ret = bgpio_init(gc, dev, 4, base + RDA_GPO_SET, base + RDA_GPO_SET,
++			 base + RDA_GPO_CLR, NULL, NULL, 0);
++	if (ret)
++		return ret;
++
++	gc->base = -1;
++	gc->ngpio = RDA_GPO_NR;
++	gc->owner = THIS_MODULE;
++
++	return devm_gpiochip_add_data(dev, gc, NULL);
++}
++
++static const struct of_device_id rda_gpo_of_match[] = {
++	{ .compatible = "rda,8810pl-gpo" },
++	{ }
++};
++
++static struct platform_driver rda_gpo_driver = {
++	.probe = rda_gpo_probe,
++	.driver = {
++		.name = "rda-gpo",
++		.of_match_table = rda_gpo_of_match,
++	},
++};
++builtin_platform_driver(rda_gpo_driver);

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 10:14:45 +0200
+Subject: [PATCH] mmc: rda: reset the controller after a failed transfer
+
+A write that fails leaves up to four words in the controller's FIFO, and
+nothing removes them. They go out in front of the next write, and every
+write from then on is shifted by 16 bytes, without any error. This
+destroyed the group descriptors of an ext4 root filesystem.
+
+Reset the controller and restore its settings after each failed transfer.
+---
+ drivers/mmc/host/rda-mmc.c | 47 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/drivers/mmc/host/rda-mmc.c b/drivers/mmc/host/rda-mmc.c
+index 332bb41..4e65edb 100644
+--- a/drivers/mmc/host/rda-mmc.c
++++ b/drivers/mmc/host/rda-mmc.c
+@@ -127,6 +127,10 @@ struct rda_mmc_host {
+ 
+ 	bool sdio_irq;
+ 
++	/* last clock settings, a controller reset loses them */
++	u32 reg_speed;
++	u32 reg_mclk;
++
+ 	spinlock_t lock;
+ 	struct completion c;
+ 
+@@ -160,6 +164,42 @@ static void rda_mmc_reset(struct rda_mmc_host *priv)
+ 	mdelay(1);
+ }
+ 
++/*
++ * A failed transfer leaves up to four words in the controller's FIFO. They go
++ * out in front of the data of the next write, shifting it by 16 bytes, and as
++ * the FIFO then keeps the end of that write, so is every transfer after it.
++ * Only a reset clears the FIFO.
++ */
++static void rda_mmc_recover(struct rda_mmc_host *priv)
++{
++	void __iomem *base = priv->base;
++	unsigned long flags;
++	u32 mask = SDMMC_INT_RD_ERR | SDMMC_INT_WR_ERR | SDMMC_INT_DAT_OVER;
++
++	/* The lock keeps the interrupt handler and the SDIO mask updates out */
++	spin_lock_irqsave(&priv->lock, flags);
++
++	reset_control_assert(priv->reset);
++	udelay(10);
++	reset_control_deassert(priv->reset);
++	udelay(10);
++
++	writel(FIELD_PREP(SDMMC_CTRL_ENDIAN, 1) | SDMMC_CTRL_SOFTRST_L,
++	       base + SDMMC_REG_CTRL);
++	writel(BIT(priv->bus_width), base + SDMMC_REG_DATA_WIDTH);
++	writel(priv->reg_speed, base + SDMMC_REG_TRANS_SPEED);
++	writel(priv->reg_mclk, base + SDMMC_REG_MCLK_ADJUST);
++	if (priv->sdio_irq)
++		mask |= SDMMC_INT_SDIO;
++	writel(mask, base + SDMMC_REG_INT_MASK);
++	writel(0xFFFFFFFF, base + SDMMC_REG_INT_CLEAR);
++
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	/* Let the card see some clock cycles before the next command */
++	udelay(100);
++}
++
+ static void rda_mmc_recv_resp(struct mmc_host *host, struct mmc_command *cmd)
+ {
+ 	struct rda_mmc_host *priv = mmc_priv(host);
+@@ -479,6 +519,9 @@ static void rda_mmc_finish_data(struct mmc_host *host, struct mmc_request *mrq,
+ 	 * we don't have to send a stop command here.
+ 	 */
+ 	dmaengine_terminate_sync(chan);
++
++	if (mrq->data->error)
++		rda_mmc_recover(priv);
+ }
+ 
+ static void rda_mmc_request(struct mmc_host *host, struct mmc_request *req)
+@@ -542,6 +585,7 @@ static void rda_mmc_request(struct mmc_host *host, struct mmc_request *req)
+ 	if (timedout) {
+ 		dmaengine_terminate_sync(chan);
+ 		rda_mmc_data_abort(host, req);
++		rda_mmc_recover(priv);
+ 		req->cmd->error = -ETIMEDOUT;
+ 		req->data->error = -ETIMEDOUT;
+ 	} else {
+@@ -612,12 +656,15 @@ static void rda_mmc_set_ios(struct mmc_host *host, struct mmc_ios *ios)
+ 
+ 			reg_mclk |= priv->mclk_adj;
+ 
++			priv->reg_speed = clk_div;
++			priv->reg_mclk = reg_mclk;
+ 			writel_relaxed(clk_div, base + SDMMC_REG_TRANS_SPEED);
+ 			writel_relaxed(reg_mclk, base + SDMMC_REG_MCLK_ADJUST);
+ 
+ 			dev_dbg(dev, "set clk = %d - mclk = %ld - divider = %d\n",
+ 					ios->clock, mclk_rate, clk_div);
+ 		} else {
++			priv->reg_mclk = SDMMC_MCLK_DISABLE;
+ 			writel_relaxed(SDMMC_MCLK_DISABLE, base + SDMMC_REG_MCLK_ADJUST);
+ 		}
+ 	}

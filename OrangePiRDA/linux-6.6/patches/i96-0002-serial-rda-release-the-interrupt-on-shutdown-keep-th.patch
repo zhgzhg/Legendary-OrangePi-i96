@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 10:14:45 +0200
+Subject: [PATCH] serial: rda: release the interrupt on shutdown, keep the
+ console on
+
+Shutdown did not free the interrupt, so opening the port again failed with
+-EBUSY and left it disabled. When that port is the console, the next
+kernel message then waits forever for room in the FIFO.
+---
+ drivers/tty/serial/rda-uart.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/tty/serial/rda-uart.c b/drivers/tty/serial/rda-uart.c
+index be5c842..fe87cfd 100644
+--- a/drivers/tty/serial/rda-uart.c
++++ b/drivers/tty/serial/rda-uart.c
+@@ -471,11 +471,19 @@ static void rda_uart_shutdown(struct uart_port *port)
+ 	rda_uart_stop_tx(port);
+ 	rda_uart_stop_rx(port);
+ 
+-	val = rda_uart_read(port, RDA_UART_CTRL);
+-	val &= ~RDA_UART_ENABLE;
+-	rda_uart_write(port, val, RDA_UART_CTRL);
++	/*
++	 * Kernel messages can still come while the console's tty is closed,
++	 * and writing them waits for room in the FIFO: keep it draining.
++	 */
++	if (!uart_console(port)) {
++		val = rda_uart_read(port, RDA_UART_CTRL);
++		val &= ~RDA_UART_ENABLE;
++		rda_uart_write(port, val, RDA_UART_CTRL);
++	}
+ 
+ 	spin_unlock_irqrestore(&port->lock, flags);
++
++	free_irq(port->irq, port);
+ }
+ 
+ static const char *rda_uart_type(struct uart_port *port)

@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 10:14:46 +0200
+Subject: [PATCH] ARM: dts: unisoc: rda8810pl: add USB host, enable it on the
+ Orange Pi i96
+
+Also add the general purpose outputs: GPO_1 drives the ID pin of the USB
+PHY.
+---
+ .../dts/unisoc/rda8810pl-orangepi-i96.dts     | 13 ++++++++++
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi       | 26 ++++++++++++++++++-
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 5c9745f..d076e32 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -133,6 +133,19 @@ bt_rf: bluetooth@16 {
+ 	};
+ };
+ 
++/*
++ * One controller serves both the USB-A port and the micro USB connector.
++ * Only host mode is supported: GPO_1 drives the ID pin, low for host, and
++ * GPIO_A17 switches the 5V supply of the USB-A port.
++ */
++&usb {
++	dr_mode = "host";
++	vbus-gpios = <&gpioa 17 GPIO_ACTIVE_HIGH>;
++	plugin-gpios = <&gpiob 5 GPIO_ACTIVE_HIGH>;
++	usbid-gpios = <&gpo 1 GPIO_ACTIVE_HIGH>;
++	status = "okay";
++};
++
+ &uart1 {
+ 	status = "okay";
+ 	clocks = <&uart_clk>;
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+index 0886360..cd3d426 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
++++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+@@ -27,6 +27,11 @@ cpu@0 {
+ 		};
+ 	};
+ 
++	usb_phy: usb-phy {
++		compatible = "usb-nop-xceiv";
++		#phy-cells = <0>;
++	};
++
+ 	sram@100000 {
+ 		compatible = "mmio-sram";
+ 		reg = <0x100000 0x10000>;
+@@ -75,6 +80,17 @@ gpioc: gpioc@1a08000 {
+ 		};
+ 	};
+ 
++	usb: usb@20400000 {
++		compatible = "rda,8810pl-musb";
++		reg = <0x20400000 0x40000>;
++		interrupts = <20 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "mc";
++		clocks = <&ap_syscon CLK_USB>;
++		resets = <&ap_syscon RST_AHB1_USBC>;
++		usb-phy = <&usb_phy>;
++		status = "disabled";
++	};
++
+ 	apb@20800000 {
+ 		compatible = "simple-bus";
+ 		#address-cells = <1>;
+@@ -112,7 +128,7 @@ timer@10000 {
+ 
+ 		gpioa: gpioa@30000 {
+ 			compatible = "rda,8810pl-gpio";
+-			reg = <0x30000 0x1000>;
++			reg = <0x30000 0x30>;
+ 			gpio-controller;
+ 			#gpio-cells = <2>;
+ 			ngpios = <32>;
+@@ -121,6 +137,14 @@ gpioa: gpioa@30000 {
+ 			interrupts = <12 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		/* output-only lines, next to the registers of bank A */
++		gpo: gpio@30030 {
++			compatible = "rda,8810pl-gpo";
++			reg = <0x30030 0x8>;
++			gpio-controller;
++			#gpio-cells = <2>;
++		};
++
+ 		gpiob: gpiob@31000 {
+ 			compatible = "rda,8810pl-gpio";
+ 			reg = <0x31000 0x1000>;

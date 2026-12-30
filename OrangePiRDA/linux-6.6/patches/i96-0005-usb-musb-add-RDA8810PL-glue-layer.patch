@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 10:14:46 +0200
+Subject: [PATCH] usb: musb: add RDA8810PL glue layer
+
+Host mode only, without DMA. Ported from the vendor's 3.10 glue and PHY
+drivers, with the wait for a valid VBUS that adapters plugged in at boot
+need.
+---
+ drivers/usb/musb/Kconfig  |   9 +
+ drivers/usb/musb/Makefile |   1 +
+ drivers/usb/musb/rda.c    | 385 ++++++++++++++++++++++++++++++++++++++
+ include/linux/rda-mdsys.h |   1 +
+ 4 files changed, 396 insertions(+)
+ create mode 100644 drivers/usb/musb/rda.c
+
+diff --git a/drivers/usb/musb/Kconfig b/drivers/usb/musb/Kconfig
+index 9a8cf3d..42d91e3 100644
+--- a/drivers/usb/musb/Kconfig
++++ b/drivers/usb/musb/Kconfig
+@@ -122,6 +122,15 @@ config USB_MUSB_POLARFIRE_SOC
+ 	  This support is also available as a module.  If so, the module
+ 	  will be called mpfs.
+ 
++config USB_MUSB_RDA
++	tristate "RDA Micro RDA8810PL"
++	depends on ARCH_RDA || COMPILE_TEST
++	depends on NOP_USB_XCEIV
++	depends on USB_MUSB_HOST || USB_MUSB_DUAL_ROLE
++	help
++	  Say Y here to enable USB host support on the RDA Micro RDA8810PL
++	  SoC, found for example on the Orange Pi i96.
++
+ comment "MUSB DMA mode"
+ 
+ config MUSB_PIO_ONLY
+diff --git a/drivers/usb/musb/Makefile b/drivers/usb/musb/Makefile
+index 5dccf0e..f70fabc 100644
+--- a/drivers/usb/musb/Makefile
++++ b/drivers/usb/musb/Makefile
+@@ -24,6 +24,7 @@ obj-$(CONFIG_USB_MUSB_JZ4740)			+= jz4740.o
+ obj-$(CONFIG_USB_MUSB_SUNXI)			+= sunxi.o
+ obj-$(CONFIG_USB_MUSB_MEDIATEK)      		+= mediatek.o
+ obj-$(CONFIG_USB_MUSB_POLARFIRE_SOC)		+= mpfs.o
++obj-$(CONFIG_USB_MUSB_RDA)			+= rda.o
+ 
+ # the kconfig must guarantee that only one of the
+ # possible I/O schemes will be enabled at a time ...
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+new file mode 100644
+index 0000000..c72a32b
+--- /dev/null
++++ b/drivers/usb/musb/rda.c
+@@ -0,0 +1,385 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * RDA Micro RDA8810PL MUSB glue layer, host mode
++ *
++ * Based on the RDA Microelectronics Linux 3.10 glue and PHY drivers
++ * (drivers/usb/musb/rda.c, drivers/usb/phy/phy-rda-usb.c),
++ * Copyright (C) 2012-2013 RDA Microelectronics Inc.
++ *
++ * The controller is a non-multipoint HDRC with indexed endpoint registers.
++ * Offset 0x8c, an endpoint address register on multipoint controllers, is
++ * the PHY clock register here.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/rda-mdsys.h>
++#include <linux/reset.h>
++#include <linux/usb/of.h>
++#include <linux/workqueue.h>
++#include "musb_core.h"
++
++#define RDA_MUSB_NUM_EPS	16
++#define RDA_MUSB_RAM_BITS	12
++
++/* A device that is already plugged in delays VBUS by about 200 ms */
++#define RDA_VBUS_VALID_US	1000000
++#define RDA_VBUS_OFF_MS		1000
++#define RDA_VBUS_MAX_RETRIES	5
++
++struct rda_glue {
++	struct device *dev;
++	struct platform_device *musb_pdev;
++	struct musb *musb;
++	struct clk *clk;
++	struct reset_control *rst;
++	struct gpio_desc *vbus;
++	struct gpio_desc *plugin;
++	struct gpio_desc *usbid;
++	struct delayed_work vbus_work;
++	unsigned long last_vbus_error;
++	unsigned int vbus_retries;
++	bool vbus_recovering;	/* protected by musb->lock */
++	bool reported;
++};
++
++static struct rda_glue *musb_to_glue(struct musb *musb)
++{
++	return dev_get_drvdata(musb->controller->parent);
++}
++
++static irqreturn_t rda_musb_interrupt(int irq, void *__hci)
++{
++	struct musb *musb = __hci;
++	irqreturn_t ret = IRQ_NONE;
++	unsigned long flags;
++
++	spin_lock_irqsave(&musb->lock, flags);
++
++	/* The interrupt registers are cleared by reading them */
++	musb->int_usb = musb_readb(musb->mregs, MUSB_INTRUSB) & ~MUSB_INTR_SOF;
++	musb->int_tx = musb_readw(musb->mregs, MUSB_INTRTX);
++	musb->int_rx = musb_readw(musb->mregs, MUSB_INTRRX);
++
++	if (musb->int_usb || musb->int_tx || musb->int_rx)
++		ret = musb_interrupt(musb);
++
++	spin_unlock_irqrestore(&musb->lock, flags);
++
++	return ret;
++}
++
++/*
++ * Starting the session before VBUS is valid ends in VBUS_ERROR, and the core
++ * shuts the port down after three of those.
++ */
++static int rda_musb_wait_vbus(struct musb *musb)
++{
++	u8 devctl;
++	int ret;
++
++	ret = read_poll_timeout(musb_readb, devctl,
++				(devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS,
++				10000, RDA_VBUS_VALID_US, false,
++				musb->mregs, MUSB_DEVCTL);
++	if (ret)
++		dev_warn(musb->controller,
++			 "VBUS not valid after 1 s (devctl %02x)\n", devctl);
++	else
++		dev_info(musb->controller, "VBUS valid (devctl %02x)\n", devctl);
++
++	return ret;
++}
++
++static void rda_musb_vbus_work(struct work_struct *work)
++{
++	struct rda_glue *glue = container_of(work, struct rda_glue,
++					     vbus_work.work);
++	struct musb *musb = glue->musb;
++	unsigned long flags;
++	u8 devctl;
++
++	gpiod_set_value_cansleep(glue->vbus, 1);
++	rda_musb_wait_vbus(musb);
++
++	spin_lock_irqsave(&musb->lock, flags);
++	musb->port1_status &= ~USB_PORT_STAT_OVERCURRENT;
++	musb->vbuserr_retry = VBUSERR_RETRY_COUNT;
++	musb_set_state(musb, OTG_STATE_A_WAIT_BCON);
++	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++	musb_writeb(musb->mregs, MUSB_DEVCTL, devctl | MUSB_DEVCTL_SESSION);
++	glue->vbus_recovering = false;
++	spin_unlock_irqrestore(&musb->lock, flags);
++}
++
++/* Called with musb->lock held */
++static void rda_musb_set_vbus(struct musb *musb, int is_on)
++{
++	struct rda_glue *glue = musb_to_glue(musb);
++
++	if (glue->vbus_recovering)
++		return;
++
++	gpiod_set_value(glue->vbus, is_on);
++
++	/* After a VBUS error, power-cycle the port instead of leaving it off */
++	if (is_on || !(musb->port1_status & USB_PORT_STAT_OVERCURRENT))
++		return;
++
++	if (time_after(jiffies, glue->last_vbus_error + 60 * HZ))
++		glue->vbus_retries = 0;
++	glue->last_vbus_error = jiffies;
++
++	if (glue->vbus_retries++ >= RDA_VBUS_MAX_RETRIES) {
++		dev_err(musb->controller, "VBUS keeps failing, port is off\n");
++		return;
++	}
++
++	glue->vbus_recovering = true;
++	schedule_delayed_work(&glue->vbus_work,
++			      msecs_to_jiffies(RDA_VBUS_OFF_MS));
++}
++
++static int rda_musb_vbus_status(struct musb *musb)
++{
++	return gpiod_get_value(musb_to_glue(musb)->vbus);
++}
++
++/*
++ * Log what the silicon is, and whether software can write the data toggles
++ * (H_WR_DATATOGGLE). The vendor driver works as if it cannot.
++ */
++static void rda_musb_report(struct musb *musb)
++{
++	void __iomem *mbase = musb->mregs;
++	void __iomem *epio = musb->endpoints[1].regs;
++	bool tx_wr, rx_wr;
++
++	musb_ep_select(mbase, 1);
++	musb_writew(epio, MUSB_TXCSR, MUSB_TXCSR_MODE |
++		    MUSB_TXCSR_H_WR_DATATOGGLE | MUSB_TXCSR_H_DATATOGGLE);
++	tx_wr = musb_readw(epio, MUSB_TXCSR) & MUSB_TXCSR_H_DATATOGGLE;
++	musb_writew(epio, MUSB_TXCSR, MUSB_TXCSR_CLRDATATOG);
++	musb_writew(epio, MUSB_TXCSR, 0);
++	musb_writew(epio, MUSB_RXCSR,
++		    MUSB_RXCSR_H_WR_DATATOGGLE | MUSB_RXCSR_H_DATATOGGLE);
++	rx_wr = musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_H_DATATOGGLE;
++	musb_writew(epio, MUSB_RXCSR, MUSB_RXCSR_CLRDATATOG);
++	musb_writew(epio, MUSB_RXCSR, 0);
++
++	dev_info(musb->controller,
++		 "RTL %lu.%lu, %d endpoints, ep1 fifo tx %d rx %d%s, writable toggles: tx %s, rx %s\n",
++		 (unsigned long)MUSB_HWVERS_MAJOR(musb->hwvers),
++		 (unsigned long)MUSB_HWVERS_MINOR(musb->hwvers),
++		 musb->nr_endpoints, musb->endpoints[1].max_packet_sz_tx,
++		 musb->endpoints[1].max_packet_sz_rx,
++		 musb->endpoints[1].is_shared_fifo ? " shared" : "",
++		 tx_wr ? "yes" : "no", rx_wr ? "yes" : "no");
++}
++
++/* Called from musb_start(), with musb->lock held, before the session starts */
++static void rda_musb_enable(struct musb *musb)
++{
++	struct rda_glue *glue = musb_to_glue(musb);
++
++	if (!glue->reported) {
++		glue->reported = true;
++		rda_musb_report(musb);
++	}
++
++	/* The vendor driver sends one packet at a time and widens the EOF1 */
++	musb->bulk_split = false;
++	musb->bulk_combine = false;
++	musb_writeb(musb->mregs, MUSB_HS_EOF1, 0xff);
++	musb_writeb(musb->mregs, MUSB_FS_EOF1, 0xff);
++	musb_writeb(musb->mregs, MUSB_LS_EOF1, 0xff);
++
++	musb_set_state(musb, OTG_STATE_A_WAIT_BCON);
++	rda_musb_set_vbus(musb, 1);
++}
++
++/*
++ * The hardware tracks the data toggles across transfers. Reset an endpoint's
++ * toggle when the USB core did, then mark it as set to leave it alone.
++ */
++static u16 rda_musb_get_toggle(struct musb_qh *qh, int is_out)
++{
++	return 1;
++}
++
++static u16 rda_musb_set_toggle(struct musb_qh *qh, int is_out, struct urb *urb)
++{
++	if (usb_gettoggle(urb->dev, qh->epnum, is_out))
++		return 0;
++
++	usb_settoggle(urb->dev, qh->epnum, is_out, 1);
++
++	return is_out ? MUSB_TXCSR_CLRDATATOG : MUSB_RXCSR_CLRDATATOG;
++}
++
++static int rda_musb_init(struct musb *musb)
++{
++	struct rda_glue *glue = musb_to_glue(musb);
++	int ret;
++
++	musb->xceiv = devm_usb_get_phy_by_phandle(glue->dev, "usb-phy", 0);
++	if (IS_ERR(musb->xceiv))
++		return dev_err_probe(musb->controller, PTR_ERR(musb->xceiv),
++				     "no USB PHY\n");
++
++	musb->isr = rda_musb_interrupt;
++	glue->musb = musb;
++
++	/* The PHY supply belongs to the modem, which the bootloader starts */
++	ret = rda_mdsys_pm_enable(RDA_MDSYS_PM_ID_USB, true);
++	if (ret)
++		dev_warn(musb->controller,
++			 "cannot switch v_usb on through the modem: %d\n", ret);
++
++	gpiod_set_value_cansleep(glue->plugin, 1);
++	gpiod_set_value_cansleep(glue->vbus, 1);
++	rda_musb_wait_vbus(musb);
++
++	/* Nothing to save by suspending, no clock or supply is ever gated */
++	pm_runtime_get_noresume(musb->controller);
++
++	return 0;
++}
++
++static int rda_musb_exit(struct musb *musb)
++{
++	struct rda_glue *glue = musb_to_glue(musb);
++
++	cancel_delayed_work_sync(&glue->vbus_work);
++	gpiod_set_value_cansleep(glue->vbus, 0);
++	rda_mdsys_pm_enable(RDA_MDSYS_PM_ID_USB, false);
++	pm_runtime_put_noidle(musb->controller);
++
++	return 0;
++}
++
++static const struct musb_platform_ops rda_musb_ops = {
++	.quirks		= MUSB_INDEXED_EP | MUSB_HOST_HW_TOGGLE |
++			  MUSB_HOST_NO_DOUBLE_BUFFER,
++	.init		= rda_musb_init,
++	.exit		= rda_musb_exit,
++	.enable		= rda_musb_enable,
++	.vbus_status	= rda_musb_vbus_status,
++	.set_vbus	= rda_musb_set_vbus,
++	.get_toggle	= rda_musb_get_toggle,
++	.set_toggle	= rda_musb_set_toggle,
++};
++
++static int rda_musb_probe(struct platform_device *pdev)
++{
++	struct musb_hdrc_platform_data pdata = {};
++	struct device *dev = &pdev->dev;
++	struct platform_device_info pinfo = {};
++	struct musb_hdrc_config *config;
++	struct rda_glue *glue;
++	int ret;
++
++	if (usb_get_dr_mode(dev) != USB_DR_MODE_HOST)
++		return dev_err_probe(dev, -EINVAL,
++				     "only dr_mode \"host\" is supported\n");
++
++	glue = devm_kzalloc(dev, sizeof(*glue), GFP_KERNEL);
++	config = devm_kzalloc(dev, sizeof(*config), GFP_KERNEL);
++	if (!glue || !config)
++		return -ENOMEM;
++
++	glue->dev = dev;
++	INIT_DELAYED_WORK(&glue->vbus_work, rda_musb_vbus_work);
++
++	glue->vbus = devm_gpiod_get(dev, "vbus", GPIOD_OUT_LOW);
++	if (IS_ERR(glue->vbus))
++		return dev_err_probe(dev, PTR_ERR(glue->vbus), "no VBUS GPIO\n");
++
++	glue->plugin = devm_gpiod_get_optional(dev, "plugin", GPIOD_OUT_HIGH);
++	if (IS_ERR(glue->plugin))
++		return dev_err_probe(dev, PTR_ERR(glue->plugin),
++				     "bad plugin GPIO\n");
++
++	/* Drives the ID pin of the PHY: low makes the controller the A device */
++	glue->usbid = devm_gpiod_get_optional(dev, "usbid", GPIOD_OUT_LOW);
++	if (IS_ERR(glue->usbid))
++		return dev_err_probe(dev, PTR_ERR(glue->usbid),
++				     "bad USB ID GPIO\n");
++
++	glue->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(glue->clk))
++		return dev_err_probe(dev, PTR_ERR(glue->clk), "no clock\n");
++
++	glue->rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(glue->rst))
++		return dev_err_probe(dev, PTR_ERR(glue->rst), "no reset\n");
++
++	ret = reset_control_assert(glue->rst);
++	if (ret)
++		return ret;
++	fsleep(1000);
++	ret = reset_control_deassert(glue->rst);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, glue);
++
++	config->multipoint = false;
++	config->num_eps = RDA_MUSB_NUM_EPS;
++	config->ram_bits = RDA_MUSB_RAM_BITS;
++	config->maximum_speed = usb_get_maximum_speed(dev);
++
++	pdata.mode = MUSB_HOST;
++	pdata.power = 250;	/* in units of 2 mA */
++	pdata.config = config;
++	pdata.platform_ops = &rda_musb_ops;
++
++	pinfo.name = "musb-hdrc";
++	pinfo.id = PLATFORM_DEVID_AUTO;
++	pinfo.parent = dev;
++	pinfo.fwnode = of_fwnode_handle(dev->of_node);
++	pinfo.of_node_reused = true;
++	pinfo.res = pdev->resource;
++	pinfo.num_res = pdev->num_resources;
++	pinfo.data = &pdata;
++	pinfo.size_data = sizeof(pdata);
++	pinfo.dma_mask = DMA_BIT_MASK(32);
++
++	glue->musb_pdev = platform_device_register_full(&pinfo);
++
++	return PTR_ERR_OR_ZERO(glue->musb_pdev);
++}
++
++static void rda_musb_remove(struct platform_device *pdev)
++{
++	struct rda_glue *glue = platform_get_drvdata(pdev);
++
++	platform_device_unregister(glue->musb_pdev);
++}
++
++static const struct of_device_id rda_musb_of_match[] = {
++	{ .compatible = "rda,8810pl-musb" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_musb_of_match);
++
++static struct platform_driver rda_musb_driver = {
++	.probe = rda_musb_probe,
++	.remove_new = rda_musb_remove,
++	.driver = {
++		.name = "musb-rda",
++		.of_match_table = rda_musb_of_match,
++	},
++};
++module_platform_driver(rda_musb_driver);
++
++MODULE_DESCRIPTION("RDA8810PL MUSB glue layer");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/rda-mdsys.h b/include/linux/rda-mdsys.h
+index 8efe323..98484ba 100644
+--- a/include/linux/rda-mdsys.h
++++ b/include/linux/rda-mdsys.h
+@@ -30,6 +30,7 @@
+ #define RDA_MDSYS_PM_CMD_EN		0x1001	/* {pm_id, 0|1} */
+ 
+ /* PM ids (vendor arch/arm/mach-rda/regulator-devices.c) */
++#define RDA_MDSYS_PM_ID_USB		6	/* v_usb: USB PHY supply */
+ #define RDA_MDSYS_PM_ID_BT		10	/* v_bt: RDA5991 combo supply */
+ #define RDA_MDSYS_PM_ID_CAM_FLASH	11
+ #define RDA_MDSYS_PM_ID_LCD		12
