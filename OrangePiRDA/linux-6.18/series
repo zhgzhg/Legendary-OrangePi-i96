@@ -55,3 +55,4 @@ i96-0011-ARM-dts-rda8810pl-add-SPI-use-SPI2-on-the-Orange-Pi-.patch
 i96-0012-wifi-rdawlan-adapt-to-Linux-6.18.patch
 i96-0013-clk-rda8810-change-the-CPU-clock-in-small-steps.patch
 i96-0014-ARM-dts-rda8810pl-add-the-CPU-speeds.patch
+i96-0015-usb-musb-rda-restart-the-port-when-a-VBUS-dip-ends-the-host-role.patch

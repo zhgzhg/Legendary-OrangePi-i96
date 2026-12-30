@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 16:18:50 +0200
+Subject: [PATCH] usb: musb: rda: restart the port when a VBUS dip ends the
+ host role
+
+After a dip of VBUS of up to 1 ms the controller goes on as a B device,
+although its ID pin is low. The core ignores the first VBUS errors, and there
+is no further interrupt, so the port stayed dead until the next start. This
+happened on a start from power-off with an SR9700 plugged in, and can be
+repeated by switching the VBUS GPIO off for 0.2 to 1 ms.
+
+Look at the role 250 ms after every VBUS error. If it is wrong, report the
+device as gone and switch VBUS off for a second. Also end the session while
+VBUS is off, because the controller reads its ID pin when a session starts.
+
+Count only errors with less than 10 s in between before giving up, not 60 s:
+single dips are harmless now.
+---
+ drivers/usb/musb/rda.c | 88 ++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 77 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+index e504b94..0db0dfd 100644
+--- a/drivers/usb/musb/rda.c
++++ b/drivers/usb/musb/rda.c
+@@ -33,7 +33,10 @@
+ /* A device that is already plugged in delays VBUS by about 200 ms */
+ #define RDA_VBUS_VALID_US	1000000
+ #define RDA_VBUS_OFF_MS		1000
++/* Give up after so many errors with less than RDA_VBUS_STABLE_S in between */
+ #define RDA_VBUS_MAX_RETRIES	5
++#define RDA_VBUS_STABLE_S	10
++#define RDA_ROLE_CHECK_MS	250
+ 
+ struct rda_glue {
+ 	struct device *dev;
+@@ -45,6 +48,7 @@ struct rda_glue {
+ 	struct gpio_desc *plugin;
+ 	struct gpio_desc *usbid;
+ 	struct delayed_work vbus_work;
++	struct delayed_work role_work;
+ 	unsigned long last_vbus_error;
+ 	unsigned int vbus_retries;
+ 	bool vbus_recovering;	/* protected by musb->lock */
+@@ -61,6 +65,7 @@ static irqreturn_t rda_musb_interrupt(int irq, void *__hci)
+ 	struct musb *musb = __hci;
+ 	irqreturn_t ret = IRQ_NONE;
+ 	unsigned long flags;
++	bool vbus_error;
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 
+@@ -69,9 +74,15 @@ static irqreturn_t rda_musb_interrupt(int irq, void *__hci)
+ 	musb->int_tx = musb_readw(musb->mregs, MUSB_INTRTX);
+ 	musb->int_rx = musb_readw(musb->mregs, MUSB_INTRRX);
+ 
++	vbus_error = musb->int_usb & MUSB_INTR_VBUSERROR;
++
+ 	if (musb->int_usb || musb->int_tx || musb->int_rx)
+ 		ret = musb_interrupt(musb);
+ 
++	if (vbus_error)
++		mod_delayed_work(system_wq, &musb_to_glue(musb)->role_work,
++				 msecs_to_jiffies(RDA_ROLE_CHECK_MS));
++
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+ 
+ 	return ret;
+@@ -120,21 +131,17 @@ static void rda_musb_vbus_work(struct work_struct *work)
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+ }
+ 
+-/* Called with musb->lock held */
+-static void rda_musb_set_vbus(struct musb *musb, int is_on)
++/*
++ * Switch VBUS off, and on again a second later. Called with musb->lock held.
++ */
++static void rda_musb_power_cycle(struct musb *musb)
+ {
+ 	struct rda_glue *glue = musb_to_glue(musb);
++	u8 devctl;
+ 
+-	if (glue->vbus_recovering)
+-		return;
+-
+-	gpiod_set_value(glue->vbus, is_on);
++	gpiod_set_value(glue->vbus, 0);
+ 
+-	/* After a VBUS error, power-cycle the port instead of leaving it off */
+-	if (is_on || !(musb->port1_status & USB_PORT_STAT_OVERCURRENT))
+-		return;
+-
+-	if (time_after(jiffies, glue->last_vbus_error + 60 * HZ))
++	if (time_after(jiffies, glue->last_vbus_error + RDA_VBUS_STABLE_S * HZ))
+ 		glue->vbus_retries = 0;
+ 	glue->last_vbus_error = jiffies;
+ 
+@@ -143,11 +150,68 @@ static void rda_musb_set_vbus(struct musb *musb, int is_on)
+ 		return;
+ 	}
+ 
++	/* The controller reads its ID pin when a new session starts */
++	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++	musb_writeb(musb->mregs, MUSB_DEVCTL, devctl & ~MUSB_DEVCTL_SESSION);
++
+ 	glue->vbus_recovering = true;
+ 	schedule_delayed_work(&glue->vbus_work,
+ 			      msecs_to_jiffies(RDA_VBUS_OFF_MS));
+ }
+ 
++/*
++ * VBUS can dip for a moment when a device charges its capacitors. The core
++ * ignores the first errors, but after a dip of up to 1 ms this controller
++ * stays in the B device role, although its ID pin is low. The port is dead
++ * then and raises no more interrupts, so look at the role a bit later.
++ */
++static void rda_musb_role_work(struct work_struct *work)
++{
++	struct rda_glue *glue = container_of(work, struct rda_glue,
++					     role_work.work);
++	struct musb *musb = glue->musb;
++	unsigned long flags;
++	u8 devctl;
++
++	spin_lock_irqsave(&musb->lock, flags);
++
++	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++	if (glue->vbus_recovering || !(devctl & MUSB_DEVCTL_BDEVICE))
++		goto out;
++
++	dev_warn(musb->controller,
++		 "host role lost after a VBUS error (devctl %02x), restarting the port\n",
++		 devctl);
++
++	/* The controller did not report that the device is gone */
++	if (musb_get_state(musb) == OTG_STATE_A_HOST ||
++	    musb_get_state(musb) == OTG_STATE_A_SUSPEND) {
++		musb->int_usb = MUSB_INTR_DISCONNECT;
++		musb->int_tx = 0;
++		musb->int_rx = 0;
++		musb_interrupt(musb);
++	}
++
++	rda_musb_power_cycle(musb);
++out:
++	spin_unlock_irqrestore(&musb->lock, flags);
++}
++
++/* Called with musb->lock held */
++static void rda_musb_set_vbus(struct musb *musb, int is_on)
++{
++	struct rda_glue *glue = musb_to_glue(musb);
++
++	if (glue->vbus_recovering)
++		return;
++
++	gpiod_set_value(glue->vbus, is_on);
++
++	/* After a VBUS error, power-cycle the port instead of leaving it off */
++	if (!is_on && (musb->port1_status & USB_PORT_STAT_OVERCURRENT))
++		rda_musb_power_cycle(musb);
++}
++
+ static int rda_musb_vbus_status(struct musb *musb)
+ {
+ 	return gpiod_get_value(musb_to_glue(musb)->vbus);
+@@ -258,6 +322,7 @@ static int rda_musb_exit(struct musb *musb)
+ {
+ 	struct rda_glue *glue = musb_to_glue(musb);
+ 
++	cancel_delayed_work_sync(&glue->role_work);
+ 	cancel_delayed_work_sync(&glue->vbus_work);
+ 	gpiod_set_value_cansleep(glue->vbus, 0);
+ 	rda_mdsys_pm_enable(RDA_MDSYS_PM_ID_USB, false);
+@@ -298,6 +363,7 @@ static int rda_musb_probe(struct platform_device *pdev)
+ 
+ 	glue->dev = dev;
+ 	INIT_DELAYED_WORK(&glue->vbus_work, rda_musb_vbus_work);
++	INIT_DELAYED_WORK(&glue->role_work, rda_musb_role_work);
+ 
+ 	glue->vbus = devm_gpiod_get(dev, "vbus", GPIOD_OUT_LOW);
+ 	if (IS_ERR(glue->vbus))
