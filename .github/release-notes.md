@@ -1,4 +1,4 @@
-Debian Bullseye (11) server image for the Orange Pi i96 with kernel `@RELEASE@`. See the changelog in the README for what changed.
+Debian Bullseye (11) server image for the Orange Pi i96 with kernel `@RELEASE@`. See the [changelog](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md) for what changed.
 
 ### New install
 

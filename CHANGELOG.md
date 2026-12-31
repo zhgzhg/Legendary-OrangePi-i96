@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Version numbers are `MAJOR.MINOR` and match the end of the kernel's local version, for example `1.38` for `-legendary-v1.38`.
-Versions before 1.38 are in the [version history of the README](README.md#version-history).
+Versions up to 1.37 were released by the original author in [TheRemote/Legendary-OrangePi-i96](https://github.com/TheRemote/Legendary-OrangePi-i96).
 
 ## [Unreleased]
 
@@ -56,5 +56,335 @@ Versions before 1.38 are in the [version history of the README](README.md#versio
 
 - USB devices that were already plugged in at power-on were not always found. The USB driver now waits up to 1 second for the supply to settle.
 
+## [1.37] - 2023-03-22
+
+### Changed
+
+- The packages of the image are updated.
+
+### Fixed
+
+- USB serial adapters with a CH340 or CH341 chip sometimes could not send data. The driver `ch341` is replaced with a corrected version. Thanks to Nyanna ([PR #6](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/6)).
+
+## [1.36] - 2022-10-24
+
+### Added
+
+- More kernel parameters that Docker needs.
+
+### Fixed
+
+- The kernel parameter for USB audio is corrected.
+
+## [1.35] - 2022-10-23
+
+### Added
+
+- Kernel modules for thin provisioning and network bridges.
+
+## [1.34] - 2022-10-14
+
+### Added
+
+- Kernel modules for USB audio devices and USB Ethernet adapters.
+
+## [1.33] - 2022-10-13
+
+### Changed
+
+- More improvements of spidev and of the CAN module. Thanks to MZA.
+
+## [1.32] - 2022-10-12
+
+### Added
+
+- The service `gpio_fixup` is back.
+
+## [1.31] - 2022-10-12
+
+### Added
+
+- A driver for USB Bluetooth adapters.
+
+## [1.30] - 2022-10-12
+
+### Added
+
+- CAN modules on the native SPI port work without building the kernel again. Thanks to MZA ([OrangePi-I96-Work](https://github.com/MehdiZAABAR/OrangePi-I96-Work/)).
+- The image builder needs the package `libarchive-tools`.
+
+### Removed
+
+- `gpio_fixup.sh`, because the board configuration is corrected.
+
+## [1.29] - 2022-09-28
+
+### Changed
+
+- The lower limit of the transmit power curve is adjusted, which makes WiFi more stable. For more messages from the WiFi driver, use `echo 4 > /sys/kernel/debug/rdawfmac/mmc*/dbglevel` (5 shows the most).
+
+## [1.28] - 2022-09-27
+
+### Fixed
+
+- Some regulatory settings of WiFi are restored, such as the country code `99`, which has a special meaning in the `cfg80211` driver.
+
+## [1.27] - 2022-09-27
+
+### Fixed
+
+- The transmit power of WiFi can be set from 10 to 20 dBm, with `iwconfig wlan0 txpower 20` or `iw dev wlan0 set txpower fixed 2000`.
+
+## [1.26] - 2022-09-27
+
+### Added
+
+- Support for CAN modules with an MCP251x. Thanks to MZA ([OrangePi-I96-Work](https://github.com/MehdiZAABAR/OrangePi-I96-Work/)).
+- The package `can-utils`.
+
+## [1.25] - 2022-09-26
+
+### Changed
+
+- The WiFi driver is cleaned up further.
+
+### Removed
+
+- Outdated default options of SSH.
+
+## [1.24] - 2022-09-25
+
+### Changed
+
+- Some regulatory settings that were hardcoded in the WiFi drivers are switched off.
+
+## [1.23] - 2022-09-25
+
+### Fixed
+
+- Many error messages in `dmesg` about WiFi, `rda-mmc` and others no longer appear.
+
+## [1.22] - 2022-09-25
+
+### Added
+
+- The packages `wireless-tools`, `lshw`, `haveged`, `libnl-3-dev` and `libnl-genl-3-dev`.
+
+### Changed
+
+- The WiFi fixes are in the source code of the driver instead of a binary driver.
+- The image builder is divided into more functions and uses its cache better when it builds again.
+
+## [1.21] - 2022-09-24
+
+### Fixed
+
+- The error "unrecognized mount option 'hidepid=invisible' or missing value" no longer appears.
+
+## [1.20] - 2022-09-24
+
+### Changed
+
+- The board starts about 10 seconds faster, because the timeout of `rda-backlight` is shorter.
+- `distributions.sh` of the image builder is divided into functions.
+
+### Fixed
+
+- The SD card driver supports the high-speed mode correctly.
+- TRIM (`fstrim`) works.
+
+## [1.19] - 2022-09-23
+
+### Added
+
+- The library OPi.GPIO, which supports devices such as the Waveshare e-paper display. Thanks to Michael ([OPi.GPIO fork](https://github.com/Farnsworth9qc/OPi.GPIO)).
+
+### Changed
+
+- The user `orangepi` is in the group `gpio`.
+
+### Removed
+
+- Parts of the scripts for other platforms than RDA.
+
+## [1.18] - 2022-09-22
+
+### Added
+
+- Support for USB sound cards (`CONFIG_SND_USB`).
+
+## [1.17] - 2022-09-20
+
+### Fixed
+
+- More faults of spidev are corrected. Thanks to MZA ([OrangePi-I96-Work](https://github.com/MehdiZAABAR/OrangePi-I96-Work/)).
+
+## [1.16] - 2022-09-19
+
+### Added
+
+- The package `cpufrequtils`. Thanks to Marco ([PR #5](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/5)).
+
+## [1.15] - 2022-09-18
+
+### Fixed
+
+- The MAC address of Bluetooth no longer changes. It is stored in `/data/misc/bluetooth`. Thanks to Marco ([PR #4](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/4)).
+
+## [1.14] - 2022-09-16
+
+### Added
+
+- The package `bluez-tools`.
+
+## [1.13] - 2022-09-16
+
+### Added
+
+- Bluetooth, with a patchram tool that starts it. Thanks to Marco ([RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram)).
+
+## [1.12] - 2022-09-14
+
+### Added
+
+- A corrected WiringPi library. Thanks to MZA ([WiringPi fork](https://github.com/MehdiZAABAR/WiringPi)).
+
+## [1.11] - 2022-09-10
+
+### Fixed
+
+- The USB gadget settings of the kernel no longer conflict. Thanks to SteveGotthardt ([PR #3](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/3)).
+
+## [1.10] - 2022-09-10
+
+### Added
+
+- A serial connection over USB. Thanks to SteveGotthardt ([PR #2](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/2)).
+
+### Fixed
+
+- The ACL is set, so that its warnings no longer appear in the log files. Thanks to SteveGotthardt ([PR #2](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/2)).
+
+## [1.9] - 2022-09-04
+
+### Added
+
+- The board can work as a HID device (keyboard and mouse). Thanks to jakeau ([PR #1](https://github.com/TheRemote/Legendary-OrangePi-i96/pull/1)).
+
+## [1.8] - 2022-09-03
+
+### Added
+
+- The package `crda`, and instructions for setting the regulatory domain (`REGDOMAIN`).
+
+## [1.7] - 2022-09-02
+
+### Changed
+
+- The service `systemd-resolved` is on, which helps with DNS over WiFi.
+- The user `orangepi` is in the groups `audio`, `bluetooth` and `netdev`.
+
+### Removed
+
+- The service `hostapd`, which crashed.
+
+### Fixed
+
+- The service `e2scrub_all` is corrected.
+
+## [1.6] - 2022-09-02
+
+### Fixed
+
+- spidev is corrected.
+
+## [1.5] - 2022-09-01
+
+### Added
+
+- A spidev interface for SPI on the GPIO pins.
+
+## [1.4] - 2022-08-31
+
+### Removed
+
+- The preset locale, because it broke the serial console on some systems. The README explains how to set your own.
+
+### Fixed
+
+- Errors about GPIO permissions at the start no longer appear.
+
+## [1.3] - 2022-08-30
+
+### Added
+
+- The script `gpio_fixup.sh` by patb, which corrects the GPIO pins at the start.
+- A replacement for the `gpio` tool.
+
+### Fixed
+
+- The MAC address of WiFi no longer changes at each start.
+
+## [1.2] - 2022-08-26
+
+### Added
+
+- The package `ntp`, which helps to set the time. Use `sudo ntpd -gq` at the first start.
+
+### Fixed
+
+- A fault of the locales is corrected.
+
+## [1.1] - 2022-08-24
+
+### Fixed
+
+- Sound and the UART are corrected, with pull requests from the official Orange Pi repository.
+
+## [1.0] - 2022-08-23
+
+### Added
+
+- The first release, with Debian 11 (bullseye) and Linux 3.10.
+- High speed (480 Mbit/s) on the USB port, which the manufacturer's kernel switches off.
+
 [unreleased]: https://github.com/zhgzhg/Legendary-OrangePi-i96/compare/1.38...HEAD
 [1.38]: https://github.com/zhgzhg/Legendary-OrangePi-i96/releases/tag/1.38
+[1.37]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.37
+[1.36]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.36
+[1.35]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.35
+[1.34]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.34
+[1.33]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.33
+[1.32]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.32
+[1.31]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.31
+[1.30]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.30
+[1.29]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.29
+[1.28]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.28
+[1.27]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.27
+[1.26]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.26
+[1.25]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.25
+[1.24]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.24
+[1.23]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.23
+[1.22]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.22
+[1.21]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.21
+[1.20]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.20
+[1.19]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.19
+[1.18]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.18
+[1.17]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.17
+[1.16]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.16
+[1.15]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.15
+[1.14]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.14
+[1.13]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.13
+[1.12]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.12
+[1.11]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.11
+[1.10]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.10
+[1.9]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.9
+[1.8]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.8
+[1.7]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.7
+[1.6]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.6
+[1.5]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.5
+[1.4]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.4
+[1.3]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.3
+[1.2]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.2
+[1.1]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.1
+[1.0]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.0
