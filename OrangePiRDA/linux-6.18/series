@@ -79,3 +79,7 @@ i96-0035-gpio-rda-make-unused-outputs-of-the-bootloader-inputs.patch
 i96-0036-ARM-dts-rda8810pl-orangepi-i96-start-with-pins-3-and-9-as-inputs.patch
 i96-0037-of-load-device-tree-overlays-from-user-space.patch
 i96-0038-ARM-dts-rda8810pl-orangepi-i96-keep-the-labels-for-overlays.patch
+i96-0039-usb-musb-gadget-count-givebacks-in-busy.patch
+i96-0040-usb-musb-gadget-don-t-flush-a-waiting-RX-packet-when-queueing-a-request.patch
+i96-0041-usb-musb-rda-add-device-mode.patch
+i96-0042-ARM-dts-rda8810pl-orangepi-i96-choose-the-USB-role-at-the-start.patch

@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 14:59:03 +0200
+Subject: [PATCH] usb: musb: rda: add device mode
+
+On the Orange Pi i96, a DIP switch connects the controller either to the
+USB-A port or to the micro USB connector, which also supplies the board.
+On the second one the board can be a USB device of a PC.
+
+Find out at the start which one it is: with the supply of the USB-A port
+off, the controller sees VBUS only on the micro USB connector. In device
+mode that supply stays off. rda.mode=host or rda.mode=device on the kernel
+command line overrides this.
+
+The controller has to be reset each time a gadget driver starts. Without
+that, it stays in the state in which musb_stop() left it and never
+connects, because VBUS does not go away in between.
+---
+ drivers/usb/musb/rda.c | 134 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 119 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+index 3602ecd..c63eec3 100644
+--- a/drivers/usb/musb/rda.c
++++ b/drivers/usb/musb/rda.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * RDA Micro RDA8810PL MUSB glue layer, host mode
++ * RDA Micro RDA8810PL MUSB glue layer
+  *
+  * Based on the RDA Microelectronics Linux 3.10 glue and PHY drivers
+  * (drivers/usb/musb/rda.c, drivers/usb/phy/phy-rda-usb.c),
+@@ -37,6 +37,12 @@
+ #define RDA_VBUS_MAX_RETRIES	5
+ #define RDA_VBUS_STABLE_S	10
+ #define RDA_ROLE_CHECK_MS	250
++/* VBUS is really gone after so many readings, 10 ms apart */
++#define RDA_VBUS_GONE_READS	5
++
++static char *mode = "auto";
++module_param(mode, charp, 0444);
++MODULE_PARM_DESC(mode, "Role of a dual-role port: auto (look at VBUS), host or device");
+ 
+ static bool high_speed;
+ module_param(high_speed, bool, 0644);
+@@ -83,7 +89,7 @@ static irqreturn_t rda_musb_interrupt(int irq, void *__hci)
+ 	if (musb->int_usb || musb->int_tx || musb->int_rx)
+ 		ret = musb_interrupt(musb);
+ 
+-	if (vbus_error)
++	if (vbus_error && musb->port_mode == MUSB_HOST)
+ 		mod_delayed_work(system_wq, &musb_to_glue(musb)->role_work,
+ 				 msecs_to_jiffies(RDA_ROLE_CHECK_MS));
+ 
+@@ -206,7 +212,7 @@ static void rda_musb_set_vbus(struct musb *musb, int is_on)
+ {
+ 	struct rda_glue *glue = musb_to_glue(musb);
+ 
+-	if (glue->vbus_recovering)
++	if (glue->vbus_recovering || musb->port_mode != MUSB_HOST)
+ 		return;
+ 
+ 	gpiod_set_value(glue->vbus, is_on);
+@@ -253,11 +259,51 @@ static void rda_musb_report(struct musb *musb)
+ 		 tx_wr ? "yes" : "no", rx_wr ? "yes" : "no");
+ }
+ 
+-/* Called from musb_start(), with musb->lock held, before the session starts */
++static int rda_musb_reset(struct rda_glue *glue)
++{
++	int ret;
++
++	ret = reset_control_assert(glue->rst);
++	if (ret)
++		return ret;
++	mdelay(1);
++
++	return reset_control_deassert(glue->rst);
++}
++
++/*
++ * The controller starts a session by itself when it sees VBUS after a reset.
++ * Without the reset it does that only once: musb_stop() ends the session, and
++ * VBUS, which also supplies the board, never goes away to start another one.
++ */
++static void rda_musb_enable_device(struct musb *musb)
++{
++	void __iomem *mbase = musb->mregs;
++	u16 intrtxe = musb_readw(mbase, MUSB_INTRTXE);
++	u16 intrrxe = musb_readw(mbase, MUSB_INTRRXE);
++	u8 intrusbe = musb_readb(mbase, MUSB_INTRUSBE);
++	u8 power = musb_readb(mbase, MUSB_POWER);
++
++	if (rda_musb_reset(musb_to_glue(musb)))
++		dev_warn(musb->controller, "cannot reset the controller\n");
++
++	musb_writeb(mbase, MUSB_POWER,
++		    power & (MUSB_POWER_ISOUPDATE | MUSB_POWER_HSENAB));
++	musb_writew(mbase, MUSB_INTRTXE, intrtxe);
++	musb_writew(mbase, MUSB_INTRRXE, intrrxe);
++	musb_writeb(mbase, MUSB_INTRUSBE, intrusbe);
++}
++
++/* Called from musb_start(), before the session starts */
+ static void rda_musb_enable(struct musb *musb)
+ {
+ 	struct rda_glue *glue = musb_to_glue(musb);
+ 
++	if (musb->port_mode != MUSB_HOST) {
++		rda_musb_enable_device(musb);
++		return;
++	}
++
+ 	if (!glue->reported) {
+ 		glue->reported = true;
+ 		rda_musb_report(musb);
+@@ -293,6 +339,37 @@ static u16 rda_musb_set_toggle(struct musb_qh *qh, int is_out, struct urb *urb)
+ 	return is_out ? MUSB_TXCSR_CLRDATATOG : MUSB_RXCSR_CLRDATATOG;
+ }
+ 
++/*
++ * A DIP switch on the Orange Pi i96 connects the controller either to the
++ * USB-A port or to the micro USB connector. It cannot be read, but it moves
++ * the VBUS sense line too: with the supply of the USB-A port off, there is
++ * VBUS only on the micro USB connector.
++ */
++static bool rda_musb_is_device(struct musb *musb)
++{
++	unsigned long timeout = jiffies + usecs_to_jiffies(RDA_VBUS_VALID_US);
++	int gone = 0;
++	u8 devctl;
++
++	if (musb->port_mode != MUSB_OTG)
++		return musb->port_mode == MUSB_PERIPHERAL;
++	if (sysfs_streq(mode, "host"))
++		return false;
++	if (sysfs_streq(mode, "device"))
++		return true;
++
++	do {
++		fsleep(10000);
++		devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++		if ((devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS)
++			gone = 0;
++		else if (++gone == RDA_VBUS_GONE_READS)
++			return false;
++	} while (time_before(jiffies, timeout));
++
++	return true;
++}
++
+ static int rda_musb_init(struct musb *musb)
+ {
+ 	struct rda_glue *glue = musb_to_glue(musb);
+@@ -313,8 +390,17 @@ static int rda_musb_init(struct musb *musb)
+ 			 "cannot switch v_usb on through the modem: %d\n", ret);
+ 
+ 	gpiod_set_value_cansleep(glue->plugin, 1);
+-	gpiod_set_value_cansleep(glue->vbus, 1);
+-	rda_musb_wait_vbus(musb);
++
++	if (rda_musb_is_device(musb)) {
++		musb->port_mode = MUSB_PERIPHERAL;
++		gpiod_set_value_cansleep(glue->usbid, 1);
++	} else {
++		musb->port_mode = MUSB_HOST;
++		gpiod_set_value_cansleep(glue->vbus, 1);
++		rda_musb_wait_vbus(musb);
++	}
++	dev_info(musb->controller, "%s mode\n",
++		 musb->port_mode == MUSB_HOST ? "host" : "device");
+ 
+ 	/* Nothing to save by suspending, no clock or supply is ever gated */
+ 	pm_runtime_get_noresume(musb->controller);
+@@ -335,11 +421,22 @@ static int rda_musb_exit(struct musb *musb)
+ 	return 0;
+ }
+ 
++/* Called at the end of the setup. The gadget code always allows high speed. */
++static int rda_musb_set_mode(struct musb *musb, u8 port_mode)
++{
++	if (port_mode == MUSB_PERIPHERAL &&
++	    musb->config->maximum_speed == USB_SPEED_FULL)
++		musb->g.max_speed = USB_SPEED_FULL;
++
++	return 0;
++}
++
+ static const struct musb_platform_ops rda_musb_ops = {
+ 	.quirks		= MUSB_INDEXED_EP | MUSB_HOST_HW_TOGGLE |
+ 			  MUSB_HOST_NO_DOUBLE_BUFFER,
+ 	.init		= rda_musb_init,
+ 	.exit		= rda_musb_exit,
++	.set_mode	= rda_musb_set_mode,
+ 	.enable		= rda_musb_enable,
+ 	.vbus_status	= rda_musb_vbus_status,
+ 	.set_vbus	= rda_musb_set_vbus,
+@@ -356,9 +453,21 @@ static int rda_musb_probe(struct platform_device *pdev)
+ 	struct rda_glue *glue;
+ 	int ret;
+ 
+-	if (usb_get_dr_mode(dev) != USB_DR_MODE_HOST)
+-		return dev_err_probe(dev, -EINVAL,
+-				     "only dr_mode \"host\" is supported\n");
++	switch (usb_get_dr_mode(dev)) {
++	case USB_DR_MODE_HOST:
++		pdata.mode = MUSB_HOST;
++		break;
++	case USB_DR_MODE_PERIPHERAL:
++		pdata.mode = MUSB_PERIPHERAL;
++		break;
++	default:
++		pdata.mode = MUSB_OTG;	/* until rda_musb_init() decides */
++		break;
++	}
++	if (IS_ENABLED(CONFIG_USB_MUSB_HOST))
++		pdata.mode = MUSB_HOST;
++	else if (IS_ENABLED(CONFIG_USB_MUSB_GADGET))
++		pdata.mode = MUSB_PERIPHERAL;
+ 
+ 	glue = devm_kzalloc(dev, sizeof(*glue), GFP_KERNEL);
+ 	config = devm_kzalloc(dev, sizeof(*config), GFP_KERNEL);
+@@ -392,11 +501,7 @@ static int rda_musb_probe(struct platform_device *pdev)
+ 	if (IS_ERR(glue->rst))
+ 		return dev_err_probe(dev, PTR_ERR(glue->rst), "no reset\n");
+ 
+-	ret = reset_control_assert(glue->rst);
+-	if (ret)
+-		return ret;
+-	fsleep(1000);
+-	ret = reset_control_deassert(glue->rst);
++	ret = rda_musb_reset(glue);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -408,7 +513,6 @@ static int rda_musb_probe(struct platform_device *pdev)
+ 	config->maximum_speed = high_speed ? USB_SPEED_HIGH :
+ 					     usb_get_maximum_speed(dev);
+ 
+-	pdata.mode = MUSB_HOST;
+ 	pdata.power = 250;	/* in units of 2 mA */
+ 	pdata.config = config;
+ 	pdata.platform_ops = &rda_musb_ops;

@@ -4,11 +4,12 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 
 | Works | Does not work yet |
 |---|---|
-| SD card, including TRIM | USB device mode (HID gadget) |
-| USB host at 12 Mbit/s (Ethernet, card reader and webcam tested) | Audio on the 40-pin header (I2S) |
-| WiFi as a client | WiFi as an access point (not tested) |
-| Bluetooth, for example speakers | Bluetooth headset microphones |
-| GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | Camera, NAND |
+| SD card, including TRIM | Camera, NAND |
+| USB host at 12 Mbit/s (Ethernet, card reader, webcam and wireless mouse tested) | Audio on the 40-pin header (I2S) |
+| The board as a keyboard, mouse, network adapter or serial port of a PC | WiFi as an access point (not tested) |
+| WiFi as a client | Bluetooth headset microphones |
+| Bluetooth, for example speakers | |
+| GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header (I2C only tested without a device) | |
 | LEDs, CPU frequency scaling | |
 | CAN modules with an MCP2515 (driver only tested without a module) | |
@@ -84,6 +85,42 @@ To keep it, add `rda.high_speed=1` to the kernel parameters in `boot.cmd`. **Do 
 Webcams work with small pictures. The tested one offers 320x240 at 5 pictures per second and 160x120 at 20. High speed does not help it: it sends 1600 bytes at once, and the USB controller has room for 1024.
 
     v4l2-ctl --list-formats-ext                             # what the camera offers (package v4l-utils)
+
+### The board as a USB device
+
+The board can be a keyboard and mouse, a network adapter or a serial port of a PC, over the micro USB cable that also supplies it. It has only one USB controller, and a block of eight switches connects that either to the USB-A port or to the micro USB connector:
+
+```text
+                [ USB-A port ]
+       ON
+       1   2   3   4   5   6   7   8
+       off off off off ON  ON  ON  ON     the USB-A port works
+       ON  ON  ON  ON  off off off off    the micro USB connector works
+                [ 40-pin header ]
+```
+
+`ON` is the side of the USB-A port. **Move the switches only while the board has no power**, and use a cable that carries data. The kernel finds out at the start which position it is and prints `host mode` or `device mode` (`dmesg | grep musb`). In the second position, nothing works on the USB-A port, and its 5 V are off.
+
+Then, as root on the board:
+
+    i96-usb-device start input          # keyboard and mouse
+    i96-usb-device type 'Hello\n'       # as on a US keyboard
+    i96-usb-device key ctrl+alt+t
+    i96-usb-device move 100 -50         # to the right and up
+    i96-usb-device click
+    i96-usb-device start net            # network adapter: ssh root@169.254.96.1 on the PC
+    i96-usb-device start serial         # /dev/ttyGS0 here, a new COM port or /dev/ttyACM0 on the PC
+    i96-usb-device stop
+
+Two of them work at the same time: `i96-usb-device start input net`. To start them with the board: `systemctl enable --now i96-usb-device@net`, or `i96-usb-device@input-net` for two.
+
+Windows 11 needs no drivers for any of them. For the network, the PC takes an address in 169.254.0.0/16 by itself, which can last a minute. On Linux, set the connection to "link-local only". Programs of your own can write reports to `/dev/hidg0` (keyboard, 8 bytes) and `/dev/hidg1` (mouse, 4 bytes).
+
+The connection runs at full speed (12 Mbit/s): the network reaches about 0.6 MB/s to the board and 0.3 MB/s from it. High speed (480 Mbit/s) worked on this connector without errors in a short test with one PC, unlike on the USB-A port, and reached 1.0 and 1.6 MB/s. To use it, add `rda.high_speed=1` to the kernel parameters in `boot.cmd`, and remove it before you move the switches back.
+
+**Known problem:** `i96-usb-device start net` can fail with `Device or resource busy` after the USB driver was detached and attached again (`unbind` and `bind`) while the board was running. `dmesg` then shows `kobject_add_internal failed for usb0 (error: -2 parent: net)`. The kernel's USB network code leaves the folder `net` of the earlier network adapter behind, and the new one collides with it. The keyboard and mouse still start. Restart the board to use the network again. Starting and stopping with `i96-usb-device` does not cause this.
+
+If a self-powered USB hub feeds 5 V back into the USB-A port, the kernel takes that for the other switch position. Add `rda.mode=host` to the kernel parameters in `boot.cmd` then.
 
 ### CPU speed
 

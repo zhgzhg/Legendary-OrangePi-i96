@@ -10,7 +10,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 board() { bash "$HERE/ssh.sh" "$@"; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 size=$((8 * 1024 * 1024))
-errors='cd /sys/class/net; for i in e*; do cat $i/statistics/{rx_errors,tx_errors,rx_dropped}; done | paste -sd" "'
+errors='cd /sys/class/net; for i in e* usb*; do [ -e $i ] || continue; cat $i/statistics/{rx_errors,tx_errors,rx_dropped}; done | paste -sd" "'
 
 board true
 before=$(board "$errors")

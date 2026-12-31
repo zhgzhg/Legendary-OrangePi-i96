@@ -1,0 +1,15 @@
+[Unit]
+Description=USB device for the PC on the micro USB connector: %i
+Documentation=file:/usr/local/sbin/i96-usb-device
+# Empty when the DIP switch is at the USB-A position
+ConditionDirectoryNotEmpty=/sys/class/udc
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/i96-usb-device start %i
+ExecStop=/usr/local/sbin/i96-usb-device stop
+
+[Install]
+WantedBy=multi-user.target

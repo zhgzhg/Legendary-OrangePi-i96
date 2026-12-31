@@ -49,11 +49,15 @@ A good start: `system running`, no failed service, 0 module errors, USB at 12 Mb
 
 Then test what the change could have broken. The board has **one USB port**, so the adapter, the card reader and the webcam are tested one after another, with the user plugging. With the SR9700 unplugged there is only WiFi or the serial console.
 
+The other position of the board's DIP switch gives a network without any adapter: through the micro USB cable, if that comes from a PC. `console.py run 'i96-usb-device start net'`, then `I96_HOST=169.254.96.1`. For `install-kernel.sh`, which restarts the board, first run `systemctl enable i96-usb-device@net`. The USB-A port and everything on it is dead in this position. See "The board as a USB device" in the [README](../../../OrangePiRDA/linux-6.18/README.md#the-board-as-a-usb-device).
+
 | Device | Check | Normal |
 |---|---|---|
 | SR9700 / QF9700 | `check-network.sh` | no loss, 1 ms, 570 kB/s through SSH, data unchanged |
 | Card reader | read 100 MB twice with `dd ... iflag=direct`, compare the checksums | 0.9 to 1.0 MB/s, no I/O errors |
 | Webcam | `scripts/check-webcam.py`, runs on the board | about 6 pictures per second at 320x240 and 15 at 160x120, none damaged |
+| Mouse | `scripts/check-mouse.py`, runs on the board | the clicks as counted by the user, one report every 8 ms while moving |
+| Board as a USB device | `i96-usb-device start input net`, then `key f13`, `move 40 0` and `check-network.sh` | the PC gets all of them, 630 kB/s to the board and 310 kB/s from it |
 | WiFi | download over `wlan0`, `tools/radio_watch.py` | about 1.4 MB/s; some lost packets are normal for this board |
 | 40-pin header | `scripts/check-gpio.py`, runs on the board, only while **nothing is connected to the header** | 93 pin tests, 0 faults |
 | SD card | write and read 12 MB with `sync`, `fstrim -v /` | 5 s, no `mmc` errors |

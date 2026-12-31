@@ -12,6 +12,9 @@ echo "modules   $(lsmod | tail -n +2 | wc -l) loaded, $(dmesg | grep -c 'Unknown
 for d in /sys/bus/usb/devices/*-*; do
 	[ -e "$d/idVendor" ] && echo "usb       $(cat "$d/idVendor"):$(cat "$d/idProduct") at $(cat "$d/speed") Mbit/s"
 done
+for d in /sys/class/udc/*; do
+	[ -e "$d" ] && echo "usb       device mode, $(cat "$d/state"), $(cat "$d/current_speed")"
+done
 for d in /sys/class/net/[ew]*; do
 	[ -e "$d" ] || continue
 	n=$(basename "$d"); echo "network   ${n%%[0-9a-f][0-9a-f]:*} $(cat "$d/operstate")" | sed 's/enx[0-9a-f]*/enx.../'

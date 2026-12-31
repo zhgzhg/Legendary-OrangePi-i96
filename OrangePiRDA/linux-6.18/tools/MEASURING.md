@@ -85,6 +85,18 @@ These made no difference: WiFi or Bluetooth off, the CPU's speed, the PHY's cloc
 
 One PLL value (register 0x89 = 0x7441) stopped the errors on an idle port, but also nearly all transfers. An idle port is not enough of a test.
 
+All of that is about the USB-A port. With the board as a USB device of a PC, on the micro USB connector, high speed had no errors. The network was measured through SSH, the serial port with random data and checksums (26 transfers of up to 2 MB, half of them while the CPU was busy, and 13 at high speed; all arrived unchanged):
+
+| | Full speed | High speed |
+|---|---|---|
+| Network to the board | 631 kB/s | 994 kB/s |
+| Network from the board | 308 kB/s | 1562 kB/s |
+| Serial port to the board | 540 kB/s | 2000 kB/s |
+| Serial port to the PC | 700 kB/s | 9000 kB/s |
+| Keyboard, mouse | one report every 8 ms, 2 ms | not measured |
+
+Test the serial port with more than 100 kB at once. Before the fix in `musb`, smaller amounts arrived complete, but of 300 kB between 6 and 128 packets of 64 bytes were missing.
+
 The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete.
 
 ## Swap

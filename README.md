@@ -336,6 +336,12 @@ loses packets at that speed. The new image with Linux 6.18 therefore
 runs it at full speed (12 Mbit/s), see its
 [README](OrangePiRDA/linux-6.18/README.md#usb).
 
+The eight small switches next to the port decide whether it works at all:
+1-4 off and 5-8 `ON` for the USB-A port, the other way round for a PC on
+the micro USB connector. With Linux 6.18 the board can then be a keyboard,
+mouse, network adapter or serial port of that PC, see
+[The board as a USB device](OrangePiRDA/linux-6.18/README.md#the-board-as-a-usb-device).
+
 - [The original Legendary-OrangePi-i96 repository](https://github.com/TheRemote/Legendary-OrangePi-i96) over which this one improves.
 - [Credit to Gabor Hidvegi for the patch itself](https://forum.armbian.com/topic/3232-orange-pi-2g-iot/page/6/) as I found his patch (which wasn't as effective for the 2G version as he would have liked due to the modem initialization dropping the speed) to be working as-is for the regular i96 without the 2G modem present.
 - [Credit to GMMan](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/pull/2) for the pull request on the official repository to fix sound playback kernel parameter issues

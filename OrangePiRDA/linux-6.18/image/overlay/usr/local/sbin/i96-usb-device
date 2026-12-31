@@ -1,0 +1,266 @@
+#!/usr/bin/python3
+"""Make the board a USB device of the PC on its micro USB connector:
+
+  i96-usb-device start [input] [net] [serial]   without a name: input
+  i96-usb-device stop
+  i96-usb-device status
+
+  input   keyboard and mouse, for the commands below
+  net     network adapter, usb0 on the board: ssh root@169.254.96.1
+  serial  serial port, /dev/ttyGS0 on the board
+
+At most two of them at once. To start them with the board, for example:
+
+  systemctl enable --now i96-usb-device@net
+  systemctl enable --now i96-usb-device@input-net
+
+With "input" running:
+
+  i96-usb-device type TEXT       as on a US keyboard, \\n is Enter
+  i96-usb-device key ctrl+alt+t  one key, with others held down
+  i96-usb-device move X Y        mouse, in steps to the right and down
+  i96-usb-device click [left|right|middle]
+  i96-usb-device wheel STEPS     positive is up
+
+The DIP switch must be at 1-4 ON, 5-8 off when the board starts. The USB-A
+port does not work then. Change the switch only while the board has no power.
+"""
+import hashlib, os, select, subprocess, sys, time
+from pathlib import Path
+
+# A PC that gets no address by DHCP takes one of 169.254.0.0/16 itself
+ADDRESS = "169.254.96.1/16"
+GADGET = Path("/sys/kernel/config/usb_gadget/i96")
+UDC = Path("/sys/class/udc")
+
+# As in the USB HID specification, but with all keys up to F24 (0x73)
+KEYBOARD = bytes.fromhex("05010906a101050719e029e71500250175019508810295017508810395057501"
+                         "050819012905910295017503910395067508150025730507190029738100c0")
+MOUSE = bytes.fromhex("05010902a1010901a10005091901290315002501950375018102950175058103"
+                      "05010930093109381581257f750895038106c0c0")
+
+MODIFIERS = {"ctrl": 1, "shift": 2, "alt": 4, "win": 8, "altgr": 64}
+KEYS = {"enter": 40, "esc": 41, "backspace": 42, "tab": 43, "space": 44, "capslock": 57,
+        "print": 70, "scrolllock": 71, "pause": 72, "insert": 73, "home": 74, "pageup": 75,
+        "delete": 76, "end": 77, "pagedown": 78, "right": 79, "left": 80, "down": 81, "up": 82}
+KEYS.update({"f%d" % n: 57 + n for n in range(1, 13)})
+KEYS.update({"f%d" % n: 91 + n for n in range(13, 25)})
+KEYS.update({c: 4 + n for n, c in enumerate("abcdefghijklmnopqrstuvwxyz1234567890")})
+KEYS.update(zip("-=[]\\", range(45, 50)))
+KEYS.update(zip(";'`,./", range(51, 57)))
+CHARS = {c: (0, k) for c, k in KEYS.items() if len(c) == 1}
+CHARS.update({c.upper(): (2, k) for c, (_, k) in list(CHARS.items()) if c.isalpha()})
+CHARS.update({up: (2, KEYS[low]) for up, low in zip("!@#$%^&*()_+{}|:\"~<>?", "1234567890-=[]\\;'`,./")})
+CHARS.update({" ": (0, 44), "\n": (0, 40), "\t": (0, 43)})
+
+
+def fail(text):
+    sys.exit("i96-usb-device: " + text)
+
+
+def controller():
+    found = sorted(UDC.glob("*")) if UDC.exists() else []
+    if not found:
+        fail("the USB controller is not in device mode. Is the DIP switch at 1-4 ON, 5-8 off,\n"
+             "and was it there when the board started? See: dmesg | grep musb")
+    return found[0]
+
+
+def put(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(value if isinstance(value, bytes) else str(value).encode())
+
+
+def users(device):
+    found = []
+    for link in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            if os.readlink(link) == device:
+                found.append("%s (%s)" % ((link.parents[1] / "comm").read_text().strip(), link.parts[2]))
+        except OSError:
+            pass    # the program has ended
+    return sorted(set(found))
+
+
+def stop():
+    if not GADGET.exists():
+        return
+    if (GADGET / "UDC").read_text().strip():
+        (GADGET / "UDC").write_text("\n")
+    if (GADGET / "functions/acm.usb0").exists():
+        # The kernel would wait without end, and block everything that looks at the
+        # settings, until all programs have closed the port. They were told to just now.
+        port = "/dev/ttyGS" + (GADGET / "functions/acm.usb0/port_num").read_text().strip()
+        for _ in range(30):
+            if not users(port):
+                break
+            time.sleep(.1)
+        else:
+            fail("switched off, but not removed. First end what uses %s: %s" % (port, ", ".join(users(port))))
+    config = GADGET / "configs/c.1"
+    for link in config.iterdir():
+        if link.is_symlink():
+            link.unlink()
+    for parent in (config / "strings", GADGET / "functions", GADGET / "strings"):
+        for entry in parent.iterdir():
+            entry.rmdir()
+    config.rmdir()
+    GADGET.rmdir()
+
+
+def start(names):
+    names = list(dict.fromkeys("-".join(names or ["input"]).split("-")))
+    if set(names) - {"input", "net", "serial"}:
+        fail("I only know input, net and serial")
+    if len(names) > 2:
+        fail("the controller has endpoints for two of them at once")
+    udc = controller()
+    if not GADGET.parent.exists():
+        subprocess.run(["modprobe", "-q", "libcomposite"])
+        if not GADGET.parent.exists():
+            fail("this kernel has no USB device support")
+    stop()
+    # The same addresses after every start, or the PC sees a new adapter each time
+    unique = hashlib.sha256(b"i96-usb-device" + Path("/etc/machine-id").read_bytes()).hexdigest()
+    try:
+        GADGET.mkdir()
+        # The Linux Foundation's numbers for a device with several functions
+        put(GADGET / "idVendor", "0x1d6b")
+        put(GADGET / "idProduct", "0x0104")
+        # Windows remembers the functions of a device by its version
+        put(GADGET / "bcdDevice", "0x01%d%d" % (sum(1 << i for i, n in enumerate(("input", "net", "serial")) if n in names), 0))
+        put(GADGET / "bcdUSB", "0x0200")
+        for name, value in (("bDeviceClass", "0xef"), ("bDeviceSubClass", "2"), ("bDeviceProtocol", "1")):
+            put(GADGET / name, value)
+        (GADGET / "strings/0x409").mkdir(parents=True)
+        put(GADGET / "strings/0x409/manufacturer", "Orange Pi")
+        put(GADGET / "strings/0x409/product", "Orange Pi i96")
+        put(GADGET / "strings/0x409/serialnumber", unique[:12])
+        config = GADGET / "configs/c.1"
+        (config / "strings/0x409").mkdir(parents=True)
+        put(config / "strings/0x409/configuration", " + ".join(names))
+        put(config / "MaxPower", 500)
+        functions = []
+        if "input" in names:
+            for name, protocol, length, interval, descriptor in (
+                    ("hid.keyboard", 1, 8, 4, KEYBOARD), ("hid.mouse", 2, 4, 1, MOUSE)):
+                f = GADGET / "functions" / name
+                f.mkdir(parents=True)
+                put(f / "protocol", protocol)
+                put(f / "subclass", 1)
+                put(f / "report_length", length)
+                put(f / "interval", interval)
+                put(f / "report_desc", descriptor)
+                functions.append(f)
+        if "net" in names:
+            f = GADGET / "functions/ncm.usb0"
+            f.mkdir(parents=True)
+            pairs = [unique[i:i + 2] for i in range(12, 22, 2)]
+            put(f / "dev_addr", ":".join(["02"] + pairs))
+            put(f / "host_addr", ":".join(["06"] + pairs))
+            functions.append(f)
+        if "serial" in names:
+            f = GADGET / "functions/acm.usb0"
+            f.mkdir(parents=True)
+            functions.append(f)
+        for f in functions:
+            (config / f.name).symlink_to(f)
+        put(GADGET / "UDC", udc.name)
+    except OSError as error:
+        stop()
+        fail("%s: %s" % (error.filename, error.strerror))
+    if "net" in names:
+        interface = (GADGET / "functions/ncm.usb0/ifname").read_text().strip()
+        subprocess.run(["ip", "address", "replace", ADDRESS, "dev", interface])
+        subprocess.run(["ip", "link", "set", interface, "up"])
+    for _ in range(50):
+        if state(udc) == "configured":
+            break
+        time.sleep(.1)
+    print("%s: %s" % (" + ".join(names), state(udc)))
+    if state(udc) != "configured":
+        print("The PC has not accepted the device yet. Is the micro USB cable in a PC, and is it a data cable?")
+
+
+def state(udc):
+    return (udc / "state").read_text().strip()
+
+
+class Reports:
+    """Sends reports of the keyboard or the mouse, each as soon as the PC has read the one before."""
+
+    def __init__(self, name):
+        dev = GADGET / "functions" / name / "dev"
+        if not dev.exists():
+            fail("first: i96-usb-device start input")
+        if state(controller()) != "configured":
+            fail("no PC is using the device")
+        self.fd = os.open("/dev/char/" + dev.read_text().strip(), os.O_RDWR | os.O_NONBLOCK)
+
+    def send(self, *values):
+        poll = select.poll()
+        poll.register(self.fd, select.POLLOUT)
+        if not poll.poll(2000):
+            fail("the PC does not read, is it asleep?")
+        os.write(self.fd, bytes(v & 255 for v in values))
+
+
+def press(keyboard, modifiers, key):
+    keyboard.send(modifiers, 0, key, 0, 0, 0, 0, 0)
+    keyboard.send(0, 0, 0, 0, 0, 0, 0, 0)
+
+
+def main(args):
+    command, args = (args[0], args[1:]) if args else ("", [])
+    if command == "start":
+        start(args)
+    elif command == "stop":
+        stop()
+    elif command == "status" and not args:
+        if not GADGET.exists() or not (GADGET / "UDC").read_text().strip():
+            print("off")
+        else:
+            names = (GADGET / "configs/c.1/strings/0x409/configuration").read_text().strip()
+            print("%s: %s" % (names, state(controller())))
+    elif command == "type" and args:
+        text = " ".join(args).replace("\\n", "\n").replace("\\t", "\t")
+        unknown = sorted(set(text) - set(CHARS))
+        if unknown:
+            fail("not on a US keyboard: " + " ".join(unknown))
+        keyboard = Reports("hid.keyboard")
+        for c in text:
+            press(keyboard, *CHARS[c])
+    elif command == "key" and len(args) == 1:
+        *held, key = args[0].lower().split("+") if args[0] != "+" else ["shift", "="]
+        if key not in KEYS or set(held) - set(MODIFIERS):
+            fail("unknown key. Known: " + " ".join([*MODIFIERS, *KEYS]))
+        press(Reports("hid.keyboard"), sum(MODIFIERS[h] for h in set(held)), KEYS[key])
+    elif command == "move" and len(args) == 2:
+        x, y = map(int, args)
+        mouse = Reports("hid.mouse")
+        while x or y:
+            dx, dy = (max(-127, min(127, v)) for v in (x, y))
+            mouse.send(0, dx, dy, 0)
+            x, y = x - dx, y - dy
+    elif command == "click" and len(args) < 2 and (args or ["left"])[0] in ("left", "right", "middle"):
+        mouse = Reports("hid.mouse")
+        mouse.send(1 << ("left", "right", "middle").index((args or ["left"])[0]), 0, 0, 0)
+        mouse.send(0, 0, 0, 0)
+    elif command == "wheel" and len(args) == 1:
+        steps = int(args[0])
+        mouse = Reports("hid.mouse")
+        for _ in range(abs(steps)):
+            mouse.send(0, 0, 0, 1 if steps > 0 else -1)
+    else:
+        print(__doc__.strip())
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ValueError:
+        fail("numbers, please")
+    except OSError as error:
+        fail("%s%s" % (error.filename + ": " if error.filename else "", error.strerror))
