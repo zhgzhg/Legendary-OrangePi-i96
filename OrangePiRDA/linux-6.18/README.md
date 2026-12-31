@@ -12,7 +12,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | Bluetooth, for example speakers | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header | |
-| [Sound over I2S](#sound-over-i2s) on the 40-pin header (playing only tested without a device) | |
+| [Sound over I2S](#sound-over-i2s) on the 40-pin header | |
 | LEDs, CPU frequency scaling | |
 | CAN modules with an MCP2515 (driver only tested without a module) | |
 | Swap file with compression in memory (zswap), Docker | |
@@ -264,9 +264,12 @@ The board has no socket for headphones, but a DAC, an amplifier or a microphone 
 | 20 | DO | DIN, DI of a DAC or an amplifier |
 | 22 | DI | DOUT, SD, DA of a microphone |
 | 35 | 2.8 V | VCC, 3V of a microphone |
+| 37 | 5 V | VIN of an amplifier with a MAX98357A |
 | 39 | GND | GND, and L/R of a microphone: it then sends the left channel |
 
 Connect the wires only while the board is off. The signals are 2.8 V, and pin 37 has 5 V: never connect a microphone's supply to it.
+
+Give GND a firm contact. With a bad ground wire an amplifier plays distorted sound or stays silent, although the board sends the right signals.
 
 The example `i2s.dts` describes a PCM5102A DAC and a microphone. Then ALSA has a sound card `I2S`:
 
@@ -277,14 +280,16 @@ The example `i2s.dts` describes a PCM5102A DAC and a microphone. Then ALSA has a
 
 If only one of the two is connected, delete the `dai-link` of the other one in the file. The remaining one is then device 0.
 
-- The rates 8, 12, 16, 24, 32, 48 and 96 kHz are exact. `plughw` converts all others, such as 44.1 kHz.
+For an amplifier with a MAX98357A, replace `ti,pcm5102a` in the file with `maxim,max98357a`. The tested module worked with nothing connected to GAIN and SD. The speaker belongs only on the two speaker terminals, never on GND.
+
+- The rates 8, 12, 16, 24, 32, 48 and 96 kHz are exact. `plughw` converts all others, such as 44.1 kHz. With a MAX98357A it also converts 12 and 24 kHz, which the driver of that amplifier does not accept.
 - The controller handles 16 bits per channel. It reads the upper 16 of a microphone with 24 bits.
 - The board always provides the clocks, with 64 bit clocks per frame. It has no output for a master clock (MCLK), so use modules that do not need one.
 - Playing and recording at the same time works, but only at the same rate.
 - Use `-c 1` for one microphone. The other channel contains noise, because nothing drives the wire during that time.
 - The first half second of a microphone is often useless, until it has settled.
 
-Tested with a microphone with an MSM261S4030H0: its recordings sound clear but are quiet (peaks at about -33 dB), so make them louder afterwards. No DAC was available: what the board sends was checked [at the pins](tools/MEASURING.md#i2s).
+Tested with a microphone with an MSM261S4030H0: its recordings sound clear but are quiet (peaks at about -33 dB), so make them louder afterwards. Playing was tested with a MAX98357A amplifier and a speaker: tones at 8, 16, 48 and 96 kHz, a voice, a melody and internet radio with `mpg123`. The PCM5102A was not tested. What the board sends was also checked [at the pins](tools/MEASURING.md#i2s).
 
 ### CAN
 

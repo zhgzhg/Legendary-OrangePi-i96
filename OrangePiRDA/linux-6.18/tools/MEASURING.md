@@ -173,6 +173,7 @@ There is no documentation of the audio interface (AIF), and the vendor's drivers
 
 - **Clock.** The audio DMA controller played from memory while its address register was read. The bit clock can come from 100 MHz or from a PLL with 24.576 MHz, which the modem firmware has already started. Divided by 8 and by 64, the second one gives exactly 48 kHz.
 - **Playing.** With the settings one would expect, LRCK and DO changed at the rising edge of the bit clock. I2S devices read at that edge, so the driver inverts the clock.
+- **Finding a bad wire.** A MAX98357A amplifier played noise or nothing at all. The samples read from the pins at the same time were right, and LRCK and DO changed at the falling edge of the bit clock, so the fault had to be after the pins. It was the contact of the wires, above all the ground.
 - **Recording.** A microphone was connected, and the bits at pin 22 were compared with the recorded samples. With a delay of 1, the setting for I2S, each sample began one bit too early. With 2, all samples were the same: 536 of 536 at 16 kHz and 1605 of 1605 at 48 kHz.
 - **Both together.** The chip can send what it plays to its own receiver (`Loopback Switch` in `amixer -c I2S`). `check-i2s.py loop`, from the [test skill](../../../.claude/skills/i96-test-kernel/scripts/check-i2s.py), plays random samples and compares them: no wrong bit at 8 to 96 kHz, nor in 45 seconds at 48 kHz while programs, the network and the SD card were busy. Only the first two samples of each playback are silent.
 
