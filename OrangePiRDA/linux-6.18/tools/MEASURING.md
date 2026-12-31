@@ -140,7 +140,18 @@ Test the serial port with more than 100 kB at once. Before the fix in `musb`, sm
 
 The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete. In a dark room the same camera sent 1.6 to 3.8 pictures per second instead of 6 and 15, all complete. In 2 of about 80 tests the kernel logged `broken !rx_reinit` from the USB driver, probably for a packet that was still on its way when the video stopped. No picture was damaged.
 
-After the error `Babble` the port stayed dead. It appeared 3 times within two minutes after a SR9700 had been plugged in, and never in the 58 starts of the port and resets after that. Later it came again while a mouse was pulled out: the contact broke and closed three times within half a second (register `DEVCTL`, read every 2 ms), and the error came right after that. So a bad contact is the likely cause. The driver restarted the port, and the next device worked. Switching the 5 V off for 0.1 to 9 ms gave a `VBUS_ERROR` each time, never a `Babble`, and the driver restarted the port. After six such errors in a short time it leaves the port off.
+After the error `Babble` the port stayed dead. It appeared 3 times within two minutes after a SR9700 had been plugged in, and never in the 58 starts of the port and resets after that. Later it came again while a mouse was pulled out: the contact broke and closed three times within half a second (register `DEVCTL`, read every 2 ms), and the error came right after that. So a bad contact is the likely cause. The driver restarted the port, and the next device worked. Switching the 5 V off for 0.1 to 9 ms gave a `VBUS_ERROR` each time, never a `Babble`, and the driver restarted the port. After six such errors in a short time it pauses for 30 seconds and starts again.
+
+A weak supply was imitated by a small program that switches the 5 V off again every millisecond (GPIO_A17, through `/dev/mem`) for 14 seconds. The network adapter was in the port, so the test ran by itself on the board, with a timer that would have restarted it. It was done with a cable that was poor anyway.
+
+| Case | Before | Now |
+|---|---|---|
+| 5 V missing for 14 s, nobody touches the port | not back after 60 s, the driver had given up | network back after 36 and 43 s |
+| Port switched off and on during the pause | took 63 s | network back after 11 s |
+| Port switched off during the pause | stayed off, switching it on took 29 s | stays off (checked for 35 s), network back 9 s after switching it on |
+| One interruption of 0.3 s | network back after 13 s, with a kernel warning | after 7 s |
+
+With one attempt after each pause instead of six, the port was not back after 60 seconds: on that cable 4 of 5 first attempts after a pause failed, and one of the next ones worked. With a good supply, the network was back about 3 seconds after each of 5 restarts of the port by hand.
 
 An AirSpy Mini was the stress test for the port, because it sends without a pause: `airspy_rx -t 5 -a 3000000` into a pipe that counts the bytes. A meter in the supply line showed up to 0.8 A.
 

@@ -91,3 +91,4 @@ i96-0047-wifi-rtw88-usb-write-the-RTL8812A-s-beacon-by-registers-at-full-speed.p
 i96-0048-usb-musb-rda-restart-the-port-after-babble.patch
 i96-0049-ASoC-rda-add-an-I2S-driver-for-the-RDA8810PL.patch
 i96-0050-ARM-dts-rda8810pl-add-the-I2S-controller.patch
+i96-0051-usb-musb-rda-keep-trying-after-VBUS-errors.patch

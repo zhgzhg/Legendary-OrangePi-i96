@@ -131,7 +131,7 @@ A device that hangs can be started again without unplugging it. As root, switch 
     P=$(echo /sys/bus/usb/devices/usb1/1-0:1.0/*port1)
     echo 1 > $P/disable; sleep 2; echo 0 > $P/disable
 
-**Devices that need much power** can overload the supply of the board. With an AirSpy Mini, the board and the device together took up to 0.8 A, but a USB 2.0 port of a PC has to supply only 0.5 A. Use a charger with 5 V and 2 A, and a short cable. When the voltage is too low, `dmesg` shows `VBUS_ERROR` and in the end `VBUS keeps failing, port is off`. Improve the supply, then restart the board.
+**Devices that need much power** can overload the supply of the board. With an AirSpy Mini, the board and the device together took up to 0.8 A, but a USB 2.0 port of a PC has to supply only 0.5 A. Use a charger with 5 V and 2 A, and a short cable. When the voltage is too low, `dmesg` shows `VBUS_ERROR` and in the end `VBUS keeps failing, port is off for 30 s`. The driver then waits for 30 seconds and tries again, for as long as it takes, so the port comes back by itself once the voltage is right. To try at once, switch the port off and on as shown above.
 
 Webcams work with small pictures. The tested one offers 320x240 at 5 pictures per second and 160x120 at 20. In a dark room it sends fewer, because it exposes each picture longer. High speed does not help it: it sends 1600 bytes at once, and the USB controller has room for 1024.
 
