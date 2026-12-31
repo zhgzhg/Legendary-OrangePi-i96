@@ -93,3 +93,4 @@ i96-0049-ASoC-rda-add-an-I2S-driver-for-the-RDA8810PL.patch
 i96-0050-ARM-dts-rda8810pl-add-the-I2S-controller.patch
 i96-0051-usb-musb-rda-keep-trying-after-VBUS-errors.patch
 i96-0052-i2c-rda-support-empty-writes-and-report-a-missing-device-at-once.patch
+i96-0053-Bluetooth-hci-rda-send-voice-over-HCI.patch

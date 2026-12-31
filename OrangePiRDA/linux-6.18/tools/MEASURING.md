@@ -105,6 +105,15 @@ Music needs 44 kB/s. 48/48 was chosen because of a second test: WiFi data that a
 
 The turns without data are 16/48. With them, WiFi reached about 550 kB/s next to a silent speaker, as much as without Bluetooth.
 
+**Voice.** With RDA's settings, the chip says that it takes 0 voice packets (`SCO MTU: 180:0` in `hciconfig`): it sends the voice of a headset to its PCM pins. With bit 7 in the first byte of the setting 0x15 it takes 8, and the voice goes over HCI. This was measured with a headset that offers both codecs:
+
+| Codec | Packets from the microphone | Result |
+|---|---|---|
+| CVSD, 8 kHz | 133 per second with 60 samples | all sound there, no clicks at the borders of the packets |
+| mSBC, 16 kHz | 133 per second with 60 bytes | not one frame header of the codec in 2100 packets |
+
+The mSBC packets contain smooth waves of 16 bit samples instead of codec data: the chip runs its CVSD decoder over them, with each of the four voice settings that were tried (0x0003, 0x0063, 0x0043 and 0x0023). The chip marks all voice packets as lost, also the good ones, so ignore that mark.
+
 ## USB
 
 A card reader with an SD card was read for minutes at a time, past the kernel's cache:

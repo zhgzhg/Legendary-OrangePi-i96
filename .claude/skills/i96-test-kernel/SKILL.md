@@ -63,6 +63,7 @@ The other position of the board's DIP switch gives a network without any adapter
 | 40-pin header | `scripts/check-gpio.py`, runs on the board, only while **nothing is connected to the header** | 93 pin tests, 0 faults |
 | I2S | `i96-overlay load /usr/local/share/i96-overlays/i2s.dts`, then `scripts/check-i2s.py loop` on the board (30 s); `mic` shows the levels of a connected microphone while the user speaks or claps, and does not store the sound | "all right"; a quiet room is at about -74 dB, a clap well above -40 |
 | I2C | `scripts/check-oled.py` on the board, with an SSD1306 display; `wait` shows a picture as soon as the display answers, so the user can check the wires | "all right", 6 to 7 pictures per second at 100 kHz |
+| Bluetooth headset | `hciconfig` while Bluetooth is on; then ask the user to put it on, record 15 s with `arecord -D bluealsa:PROFILE=sco -f S16_LE -r 8000 -c 1 -d 15 FILE`, play it back with `aplay -D bluealsa:PROFILE=sco FILE`, and delete it | `SCO MTU: 180:8` (180:0 means no microphone); the full 15 s, understandable like a phone call |
 | SD card | write and read 12 MB with `sync`, `fstrim -v /` | 5 s, no `mmc` errors |
 
 [`tools/MEASURING.md`](../../../OrangePiRDA/linux-6.18/tools/MEASURING.md) has the methods and the results so far.

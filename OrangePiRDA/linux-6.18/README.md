@@ -6,10 +6,10 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 |---|---|
 | SD card, including TRIM | Camera, NAND |
 | USB host at 12 Mbit/s (Ethernet, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
-| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | Bluetooth headset microphones |
+| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
 | WiFi as a client | |
-| Bluetooth, for example speakers | |
+| [Bluetooth](#bluetooth): speakers, headsets with their microphone, phones | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header | |
 | [Sound over I2S](#sound-over-i2s) on the 40-pin header | |
@@ -53,7 +53,7 @@ The LEDs are `green:led2`, `green:led3` and `green:led5`, as printed on the boar
 
 ### Bluetooth
 
-The chip is an RDA5991g: Bluetooth 2.1 with EDR. It does not support Bluetooth Low Energy, which most sensors, trackers and newer keyboards and mice need. Tested with a Bluetooth speaker, and with an Android phone that sent a file. Receiving files needs the package `bluez-obexd`, which is not in the image.
+The chip is an RDA5991g: Bluetooth 2.1 with EDR. It does not support Bluetooth Low Energy, which most sensors, trackers and newer keyboards and mice need. Tested with a speaker, a headset with a microphone, and an Android phone that sent a file. Receiving files needs the package `bluez-obexd`, which is not in the image.
 
 Put the other device into pairing mode, then run `bluetoothctl` and enter these commands. Use the address that the scan shows, and stay in the same session:
 
@@ -68,9 +68,16 @@ A connected speaker is the ALSA device `bluealsa`:
     aplay -D bluealsa sound.wav
     bluealsa-cli list-pcms                                  # then: bluealsa-cli volume PCM 80
 
+A headset also has a voice connection, for its microphone and for sound in the other direction:
+
+    arecord -D bluealsa:PROFILE=sco -f S16_LE -r 8000 -c 1 voice.wav
+    aplay -D bluealsa:PROFILE=sco voice.wav
+
+It sounds like a phone call, because the chip only handles the codec CVSD with 8 kHz. It garbles the clearer codec mSBC, so the driver does not offer it to headsets. Play such a recording over the voice connection, as above. On `bluealsa` alone, ALSA has to convert it to 48 kHz, and its simple conversion sounds scratchy. The voice connection was not tested together with WiFi traffic.
+
 WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed while a Bluetooth device is connected but silent, and reaches about 60 kB/s while music plays. When WiFi data arrives in bursts, the music can pause for 0.2 to 0.6 seconds. Internet radio over WiFi does this every few seconds, over USB Ethernet it does not.
 
-The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time.
+The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time and the two settings for the voice of headsets.
 
 ### No WiFi access point
 

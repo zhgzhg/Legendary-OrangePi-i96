@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 01:24:52 +0200
+Subject: [PATCH] Bluetooth: hci_rda: send voice over HCI
+
+RDA's settings send the voice of a headset to the PCM pins of the chip,
+where nothing listens. So the chip reported room for no voice packets, and
+headset microphones did not work. A bit of the system setting, known from
+RDA's code for the RDA5856, sends it over HCI instead. The chip then takes
+eight packets.
+
+Also take back the feature bit for transparent data, which RDA's settings
+turn on. The chip runs its CVSD decoder over such data too, with all voice
+settings: the frames of the mSBC codec arrive as 16 bit samples of a wave.
+Without the bit, BlueALSA and others use CVSD, which works.
+
+Tested with a headset with both codecs, in both directions.
+---
+ drivers/bluetooth/hci_rda.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_rda.c b/drivers/bluetooth/hci_rda.c
+index e649dbe..df97fee 100644
+--- a/drivers/bluetooth/hci_rda.c
++++ b/drivers/bluetooth/hci_rda.c
+@@ -84,7 +84,12 @@ static const struct rda_bt_reg rda5991g_misc[] = {
+ 	{ 0x80002374, 0x00010a02 },
+ 	{ 0x80000520, 0x00040fba },
+ 	{ 0x80000524, 0x00000001 },
+-	{ 0x80000470, 0xfa8dffff },
++	/*
++	 * The feature bits, without "transparent synchronous data" (bit 19),
++	 * which RDA sets: the chip runs its CVSD decoder over such data too.
++	 * With the bit, headsets use the mSBC codec and all sound is garbled.
++	 */
++	{ 0x80000470, 0xfa85ffff },
+ 	{ 0x80000474, 0x83793998 },
+ 	{ 0x40200030, 0x000012e9 },
+ 	{ 0x800004c8, 0x000a12e9 },
+@@ -174,7 +179,8 @@ static const u8 rda5991g_key_host_wake[] = {
+ /* The chip's own sleep mode stays off */
+ static const u8 rda5991g_key_sleep[] = { 0x00, 0x10, 0x50, 0x01, 0x0a, 0x08 };
+ 
+-static const u8 rda5991g_key_sys_config[] = { 0x10, 0x20, 0x08, 0x00 };
++/* Bit 7 of the first byte: voice goes over HCI, not to the chip's PCM pins */
++static const u8 rda5991g_key_sys_config[] = { 0x90, 0x20, 0x08, 0x00 };
+ 
+ static const u8 rda5991g_key_rf[] = {
+ 	0x00, 0x0a, 0x00, 0x0c, 0x40, 0x30, 0xb5, 0x30, 0xb5, 0x30, 0xba, 0xba
