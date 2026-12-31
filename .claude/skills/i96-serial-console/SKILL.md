@@ -58,4 +58,6 @@ At 921600 baud without flow control the board drops characters, in Linux and in 
 
 ## What only a person can do
 
+A silent console is no proof that the board hangs. It has happened that the console alone stopped, three times, while the board finished its tests. A loose serial wire was the likely cause, so ask the user to press the wires into place first. If the network still answers, use SSH; otherwise start the board again and read `journalctl -b -1` first.
+
 Nothing can reset a board that hangs: the serial driver ignores BREAK, so SysRq does not work, and the power supply is not controllable. Before you risk a hang, use `ramboot` with its automatic restart. When you need hands, collect everything into one request: "please unplug the adapter, plug in the card reader, then switch the power off and on". Say what you expect to see, and have the recorder running first.

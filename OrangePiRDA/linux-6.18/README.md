@@ -5,7 +5,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | Works | Does not work yet |
 |---|---|
 | SD card, including TRIM | Camera, NAND |
-| USB host at 12 Mbit/s (Ethernet, card reader, webcam and wireless mouse tested) | Audio on the 40-pin header (I2S) |
+| USB host at 12 Mbit/s (Ethernet, card reader, webcam and mice tested) | Audio on the 40-pin header (I2S) |
 | [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
 | WiFi as a client | Bluetooth headset microphones |
@@ -130,9 +130,13 @@ A device that hangs can be started again without unplugging it. As root, switch 
     P=$(echo /sys/bus/usb/devices/usb1/1-0:1.0/*port1)
     echo 1 > $P/disable; sleep 2; echo 0 > $P/disable
 
+**Devices that need much power** can overload the supply of the board. With an AirSpy Mini, the board and the device together took up to 0.8 A, but a USB 2.0 port of a PC has to supply only 0.5 A. Use a charger with 5 V and 2 A, and a short cable. When the voltage is too low, `dmesg` shows `VBUS_ERROR` and in the end `VBUS keeps failing, port is off`. Improve the supply, then restart the board.
+
 Webcams work with small pictures. The tested one offers 320x240 at 5 pictures per second and 160x120 at 20. In a dark room it sends fewer, because it exposes each picture longer. High speed does not help it: it sends 1600 bytes at once, and the USB controller has room for 1024.
 
     v4l2-ctl --list-formats-ext                             # what the camera offers (package v4l-utils)
+
+Radio receivers (SDR) are too fast for the port. The AirSpy Mini is recognized and can be tuned, and the package `airspy` works with it. But it sends at least 12 MB/s, and 1 MB/s arrives, so more than 90% of the samples are lost. That is enough to see which frequencies are in use, but not to listen to a station.
 
 ### The board as a USB device
 

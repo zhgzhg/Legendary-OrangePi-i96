@@ -140,7 +140,21 @@ Test the serial port with more than 100 kB at once. Before the fix in `musb`, sm
 
 The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete. In a dark room the same camera sent 1.6 to 3.8 pictures per second instead of 6 and 15, all complete. In 2 of about 80 tests the kernel logged `broken !rx_reinit` from the USB driver, probably for a packet that was still on its way when the video stopped. No picture was damaged.
 
-After the error `Babble` the port stayed dead. It appeared 3 times within two minutes after a SR9700 had been plugged in, and never in the 58 starts of the port and resets after that. Its cause is unknown. Switching the 5 V off for 0.1 to 9 ms gave a `VBUS_ERROR` each time, never a `Babble`, and the driver restarted the port. After six such errors in a short time it leaves the port off.
+After the error `Babble` the port stayed dead. It appeared 3 times within two minutes after a SR9700 had been plugged in, and never in the 58 starts of the port and resets after that. Later it came again while a mouse was pulled out: the contact broke and closed three times within half a second (register `DEVCTL`, read every 2 ms), and the error came right after that. So a bad contact is the likely cause. The driver restarted the port, and the next device worked. Switching the 5 V off for 0.1 to 9 ms gave a `VBUS_ERROR` each time, never a `Babble`, and the driver restarted the port. After six such errors in a short time it leaves the port off.
+
+An AirSpy Mini was the stress test for the port, because it sends without a pause: `airspy_rx -t 5 -a 3000000` into a pipe that counts the bytes. A meter in the supply line showed up to 0.8 A.
+
+| Supply | Result |
+|---|---|
+| Charger, meter in the line, never below 5 V | 1.0 MB/s for 50, 45, 34 (with a busy CPU and SD card), 50 and 20 seconds; 20 of 20 short starts; worked again 5 of 5 times after `airspy_rx` had been killed, and 3 of 3 times after the port was switched off and on; no `VBUS_ERROR` |
+| PC, short cable | all parts of the test ran to the end, but the serial console stopped answering after 11 seconds of the first stream |
+| PC, two cables and the meter, down to 4.8 V at the meter | the AirSpy did not start: 24 times `VBUS_ERROR` in 15 seconds, then the driver switched the port off; the board kept running |
+
+The console most likely stopped because of a loose wire at the serial adapter. It happened twice more, each time while a device was being plugged in, and the board kept running. Load, breaks and characters at wrong speeds on the line did not stop it.
+
+When `airspy_rx` ends, the kernel logs `broken !rx_reinit` and `Rx interrupt with no errors or packet!` once or more. These are packets that were still on their way. The next start worked each time.
+
+To see whether the few samples that arrive are good for anything, 512 of them at a time went through a Fourier transform. The receiver was tuned to five frequencies next to each other, and one signal stayed at the same place each time, so it was a real one.
 
 ## Swap
 
@@ -185,6 +199,7 @@ Nearly every write takes 50 or 100 ms longer than its data needs. The pause come
 ## What led to wrong results
 
 - **One measurement per setting.** WiFi's speed changes by a factor of two from one moment to the next. Switch between the settings several times (A, B, A, B) and compare the averages.
+- **A silent serial console.** It looked as if the board had frozen under load, but its log (`journalctl -b -1` after the restart) showed that every test had run to the end. Look there before you search for a crash, and press the serial wires firmly into place.
 - **A phone as the other side.** It shares its own radio between WiFi and Bluetooth, and added pauses of 70 ms to every result. A speaker does not.
 - **A distant server.** Over one WiFi network, a server on another continent sent less than 10 kB/s even without Bluetooth. Check each server without Bluetooth first.
 - **Downloads of a few seconds.** Much of that time is the slow start of the connection. Read the interface's counters over a longer time instead, as `radio_watch.py` does.
