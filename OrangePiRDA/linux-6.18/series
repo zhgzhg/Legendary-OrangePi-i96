@@ -64,3 +64,6 @@ i96-0020-ARM-dts-rda8810pl-orangepi-i96-add-Bluetooth.patch
 i96-0021-misc-add-a-driver-for-the-crystal-trim-of-the-RDA8810PL.patch
 i96-0022-ARM-dts-rda8810pl-orangepi-i96-trim-the-crystal.patch
 i96-0023-wifi-rdawlan-stop-searching-for-networks-every-30-seconds.patch
+i96-0024-usb-core-sync-noncoherent-buffers-only-once-per-transfer.patch
+i96-0025-usb-musb-rda-add-a-parameter-to-allow-high-speed.patch
+i96-0026-ARM-dts-rda8810pl-orangepi-i96-limit-USB-to-full-speed.patch

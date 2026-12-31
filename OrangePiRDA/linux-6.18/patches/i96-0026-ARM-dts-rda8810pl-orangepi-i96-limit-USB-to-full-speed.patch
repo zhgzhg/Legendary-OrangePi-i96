@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 09:04:50 +0200
+Subject: [PATCH] ARM: dts: rda8810pl-orangepi-i96: limit USB to full speed
+
+At 480 Mbit/s the board tested loses packets, several times a minute so
+badly that the controller gives up. A card reader then hangs, is reset and
+returns read errors. None of the settings tried cures this: the PLL and the
+clock of the PHY, HS_EOF1, WiFi and Bluetooth off.
+
+At 12 Mbit/s the same card reader read 400 MB without a single error.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 6752e09..62ad536 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -176,6 +176,8 @@ bt_rf: bluetooth@16 {
+  */
+ &usb {
+ 	dr_mode = "host";
++	/* High speed loses packets on this board, see rda.high_speed */
++	maximum-speed = "full-speed";
+ 	vbus-gpios = <&gpioa 17 GPIO_ACTIVE_HIGH>;
+ 	plugin-gpios = <&gpiob 5 GPIO_ACTIVE_HIGH>;
+ 	usbid-gpios = <&gpo 1 GPIO_ACTIVE_HIGH>;

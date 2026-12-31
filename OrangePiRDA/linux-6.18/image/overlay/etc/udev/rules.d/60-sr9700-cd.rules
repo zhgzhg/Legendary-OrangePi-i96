@@ -1,0 +1,4 @@
+# SR9700 / QF9700 Ethernet adapters also show up as a CD drive with a Windows
+# driver. Do not ask it every 2 seconds whether the disc has changed: when it
+# does not answer, the kernel resets the whole adapter and the network stops.
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sr*", ATTRS{idVendor}=="0fe6", ATTRS{idProduct}=="9702", ATTR{events_poll_msecs}="0"

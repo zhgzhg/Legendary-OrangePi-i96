@@ -5,7 +5,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | Works | Does not work yet |
 |---|---|
 | SD card, including TRIM | USB device mode (HID gadget) |
-| USB host (SR9700 / QF9700 Ethernet tested) | Audio on the 40-pin header (I2S) |
+| USB host at 12 Mbit/s (Ethernet, card reader and webcam tested) | Audio on the 40-pin header (I2S) |
 | WiFi as a client | WiFi as an access point (not tested) |
 | Bluetooth, for example speakers | Bluetooth headset microphones |
 | GPIO, LEDs, I2C driver (I2C not tested) | Camera, NAND |
@@ -19,13 +19,13 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, SPI, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, a fix for webcams, SPI, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
-- `tools/MEASURING.md`: how the clock, WiFi and Bluetooth were measured, with the tools for it
+- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth and USB were measured, with the tools for it
 
 ## Building
 
@@ -66,6 +66,22 @@ A connected speaker is the ALSA device `bluealsa`:
 WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed while a Bluetooth device is connected but silent, and reaches about 60 kB/s while music plays. When WiFi data arrives in bursts, the music can pause for 0.2 to 0.6 seconds. Internet radio over WiFi does this every few seconds, over USB Ethernet it does not.
 
 The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time.
+
+### USB
+
+The USB port runs at full speed (12 Mbit/s), so a USB stick or card reader reaches about 1 MB/s. At high speed (480 Mbit/s) the tested board loses packets: a card reader was faster, but it hung for seconds at a time and returned read errors. The manufacturer's 3.10 kernel limits the port in the same way. The [measurements](tools/MEASURING.md#usb) show more.
+
+To try high speed until the next restart, as root:
+
+    echo 1 > /sys/module/rda/parameters/high_speed
+    echo 20400000.usb > /sys/bus/platform/drivers/musb-rda/unbind
+    echo 20400000.usb > /sys/bus/platform/drivers/musb-rda/bind
+
+To keep it, add `rda.high_speed=1` to the kernel parameters in `boot.cmd`. **Do not write important data at high speed.**
+
+Webcams work with small pictures. The tested one offers 320x240 at 5 pictures per second and 160x120 at 20. High speed does not help it: it sends 1600 bytes at once, and the USB controller has room for 1024.
+
+    v4l2-ctl --list-formats-ext                             # what the camera offers (package v4l-utils)
 
 ### CPU speed
 

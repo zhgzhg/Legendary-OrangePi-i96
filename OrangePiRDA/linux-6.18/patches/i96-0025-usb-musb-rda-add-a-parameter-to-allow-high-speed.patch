@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 09:04:50 +0200
+Subject: [PATCH] usb: musb: rda: add a parameter to allow high speed
+
+The device tree can limit the port to full speed. With rda.high_speed=1 the
+port ignores that limit. A change through sysfs is used when the driver is
+bound to the controller again.
+---
+ drivers/usb/musb/rda.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+index 0db0dfd..3602ecd 100644
+--- a/drivers/usb/musb/rda.c
++++ b/drivers/usb/musb/rda.c
+@@ -38,6 +38,10 @@
+ #define RDA_VBUS_STABLE_S	10
+ #define RDA_ROLE_CHECK_MS	250
+ 
++static bool high_speed;
++module_param(high_speed, bool, 0644);
++MODULE_PARM_DESC(high_speed, "Allow 480 Mbit/s even if the device tree limits the port to full speed");
++
+ struct rda_glue {
+ 	struct device *dev;
+ 	struct platform_device *musb_pdev;
+@@ -401,7 +405,8 @@ static int rda_musb_probe(struct platform_device *pdev)
+ 	config->multipoint = false;
+ 	config->num_eps = RDA_MUSB_NUM_EPS;
+ 	config->ram_bits = RDA_MUSB_RAM_BITS;
+-	config->maximum_speed = usb_get_maximum_speed(dev);
++	config->maximum_speed = high_speed ? USB_SPEED_HIGH :
++					     usb_get_maximum_speed(dev);
+ 
+ 	pdata.mode = MUSB_HOST;
+ 	pdata.power = 250;	/* in units of 2 mA */

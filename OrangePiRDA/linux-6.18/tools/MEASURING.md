@@ -1,4 +1,4 @@
-# How the clock, WiFi and Bluetooth were measured
+# How the clock, WiFi, Bluetooth and USB were measured
 
 These tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
 
@@ -62,6 +62,29 @@ The pauses are those at the highest speed. A single pause of up to 200 ms can ha
 Music needs 44 kB/s. 48/48 was chosen because of a second test: WiFi data that arrives in bursts, as from an internet radio station, can stop Bluetooth for 0.2 to 0.6 seconds. In 70 seconds this happened 6 times with 48/48 and 14 times with 64/64. The reason is not known. WiFi's power saving, the player and the WiFi firmware's own settings for Bluetooth (`WID_PTA_PARAMETER`) make no difference.
 
 The turns without data are 16/48. With them, WiFi reached about 550 kB/s next to a silent speaker, as much as without Bluetooth.
+
+## USB
+
+A card reader with an SD card was read for minutes at a time, past the kernel's cache:
+
+    dd if=/dev/sdb of=/dev/null bs=2M count=100 iflag=direct
+    dmesg | grep -c -E 'three-strikes|reset .* USB device|I/O error'
+
+"Three strikes" means that the controller got no valid answer three times in a row and gave up.
+
+| | High speed (480 Mbit/s) | Full speed (12 Mbit/s) |
+|---|---|---|
+| Speed | 1.7 to 4.4 MB/s, at times near zero | 0.9 to 1.0 MB/s |
+| Three strikes | 5 to 18 per minute, even without a transfer | 0 in 7.5 minutes |
+| Failed reads | 2 of 40 in 45 seconds | 0 of 203 (400 MB) |
+
+The typical hang at high speed: the reader gets a command, but its confirmation is lost. The controller sends the command again, while the reader already waits to deliver the data. After up to 4.5 seconds the controller gives up, and the kernel resets the reader.
+
+These made no difference: WiFi or Bluetooth off, the CPU's speed, the PHY's clock (register 0x8c), `HS_EOF1`, and the settings of the USB PLL, also those of RDA's later chips. The USB clock itself is right to about 10 ppm.
+
+One PLL value (register 0x89 = 0x7441) stopped the errors on an idle port, but also nearly all transfers. An idle port is not enough of a test.
+
+The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete.
 
 ## What led to wrong results
 
