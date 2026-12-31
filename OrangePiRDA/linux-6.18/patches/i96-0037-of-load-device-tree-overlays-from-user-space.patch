@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 12:19:37 +0200
+Subject: [PATCH] of: load device tree overlays from user space
+
+A chip on the SPI port of a header has to be described in the device tree.
+Until now, that needed a new kernel image, because the device tree is
+appended to it. With this, a program can load an overlay through configfs.
+
+The paths in configfs are those of the well-known patch by Pantelis
+Antoniou.
+---
+ drivers/of/Kconfig            |  10 +++
+ drivers/of/Makefile           |   1 +
+ drivers/of/overlay-configfs.c | 153 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 164 insertions(+)
+ create mode 100644 drivers/of/overlay-configfs.c
+
+diff --git a/drivers/of/Kconfig b/drivers/of/Kconfig
+index 50697cc..93d7910 100644
+--- a/drivers/of/Kconfig
++++ b/drivers/of/Kconfig
+@@ -113,6 +113,16 @@ config OF_OVERLAY
+ 	  While this option is selected automatically when needed, you can
+ 	  enable it manually to improve device tree unit test coverage.
+ 
++config OF_CONFIGFS
++	bool "Load device tree overlays from user space"
++	depends on CONFIGFS_FS=y
++	depends on OF_OVERLAY
++	help
++	  Adds the directory device-tree/overlays to configfs. A program can
++	  load an overlay there, for example to describe a chip that is
++	  connected to a header of the board. The device tree of the board
++	  needs its symbols for that (dtc -@).
++
+ config OF_OVERLAY_KUNIT_TEST
+ 	tristate "Device Tree overlay KUnit tests" if !KUNIT_ALL_TESTS
+ 	depends on KUNIT
+diff --git a/drivers/of/Makefile b/drivers/of/Makefile
+index 379a0af..0213e17 100644
+--- a/drivers/of/Makefile
++++ b/drivers/of/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_OF_UNITTEST) += unittest.o
+ obj-$(CONFIG_OF_RESERVED_MEM) += of_reserved_mem.o
+ obj-$(CONFIG_OF_RESOLVE)  += resolver.o
+ obj-$(CONFIG_OF_OVERLAY) += overlay.o
++obj-$(CONFIG_OF_CONFIGFS) += overlay-configfs.o
+ obj-$(CONFIG_OF_NUMA) += of_numa.o
+ 
+ ifdef CONFIG_KEXEC_FILE
+diff --git a/drivers/of/overlay-configfs.c b/drivers/of/overlay-configfs.c
+new file mode 100644
+index 0000000..3e5a83d
+--- /dev/null
++++ b/drivers/of/overlay-configfs.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Load device tree overlays from user space
++ *
++ *   mkdir /sys/kernel/config/device-tree/overlays/NAME
++ *   cat overlay.dtbo > /sys/kernel/config/device-tree/overlays/NAME/dtbo
++ *   cat /sys/kernel/config/device-tree/overlays/NAME/status
++ *   rmdir /sys/kernel/config/device-tree/overlays/NAME
++ *
++ * The paths are those of the well-known patch by Pantelis Antoniou, so that
++ * existing scripts work. configfs does not report errors of a write to
++ * "dtbo", which is why "status" tells how it ended.
++ */
++
++#include <linux/configfs.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++
++#define OVERLAY_MAX_SIZE	SZ_64K
++
++struct overlay_item {
++	struct config_item item;
++	/* protects id and error */
++	struct mutex lock;
++	int id;
++	int error;
++};
++
++static struct overlay_item *to_overlay_item(struct config_item *item)
++{
++	return container_of(item, struct overlay_item, item);
++}
++
++static ssize_t overlay_item_status_show(struct config_item *item, char *page)
++{
++	struct overlay_item *overlay = to_overlay_item(item);
++
++	guard(mutex)(&overlay->lock);
++
++	if (overlay->error)
++		return sysfs_emit(page, "failed %d\n", overlay->error);
++
++	return sysfs_emit(page, "%s\n", overlay->id ? "applied" : "unapplied");
++}
++
++static ssize_t overlay_item_dtbo_write(struct config_item *item,
++				       const void *buf, size_t count)
++{
++	struct overlay_item *overlay = to_overlay_item(item);
++
++	guard(mutex)(&overlay->lock);
++
++	if (overlay->id)
++		return -EBUSY;
++
++	overlay->error = of_overlay_fdt_apply(buf, count, &overlay->id, NULL);
++	if (overlay->error) {
++		/* A part of it may have been applied */
++		if (overlay->id)
++			of_overlay_remove(&overlay->id);
++		return overlay->error;
++	}
++
++	return count;
++}
++
++CONFIGFS_ATTR_RO(overlay_item_, status);
++CONFIGFS_BIN_ATTR_WO(overlay_item_, dtbo, NULL, OVERLAY_MAX_SIZE);
++
++static struct configfs_attribute *overlay_item_attrs[] = {
++	&overlay_item_attr_status,
++	NULL
++};
++
++static struct configfs_bin_attribute *overlay_item_bin_attrs[] = {
++	&overlay_item_attr_dtbo,
++	NULL
++};
++
++static void overlay_item_release(struct config_item *item)
++{
++	struct overlay_item *overlay = to_overlay_item(item);
++
++	if (overlay->id)
++		of_overlay_remove(&overlay->id);
++
++	kfree(overlay);
++}
++
++static struct configfs_item_operations overlay_item_ops = {
++	.release = overlay_item_release,
++};
++
++static const struct config_item_type overlay_item_type = {
++	.ct_item_ops = &overlay_item_ops,
++	.ct_attrs = overlay_item_attrs,
++	.ct_bin_attrs = overlay_item_bin_attrs,
++	.ct_owner = THIS_MODULE,
++};
++
++static struct config_item *overlays_make_item(struct config_group *group,
++					      const char *name)
++{
++	struct overlay_item *overlay;
++
++	overlay = kzalloc(sizeof(*overlay), GFP_KERNEL);
++	if (!overlay)
++		return ERR_PTR(-ENOMEM);
++
++	mutex_init(&overlay->lock);
++	config_item_init_type_name(&overlay->item, name, &overlay_item_type);
++
++	return &overlay->item;
++}
++
++static struct configfs_group_operations overlays_ops = {
++	.make_item = overlays_make_item,
++};
++
++static const struct config_item_type overlays_type = {
++	.ct_group_ops = &overlays_ops,
++	.ct_owner = THIS_MODULE,
++};
++
++static const struct config_item_type device_tree_type = {
++	.ct_owner = THIS_MODULE,
++};
++
++static struct config_group overlays_group;
++
++static struct configfs_subsystem device_tree_subsys = {
++	.su_group = {
++		.cg_item = {
++			.ci_namebuf = "device-tree",
++			.ci_type = &device_tree_type,
++		},
++	},
++	.su_mutex = __MUTEX_INITIALIZER(device_tree_subsys.su_mutex),
++};
++
++static int __init overlay_configfs_init(void)
++{
++	config_group_init(&device_tree_subsys.su_group);
++	config_group_init_type_name(&overlays_group, "overlays",
++				    &overlays_type);
++	configfs_add_default_group(&overlays_group,
++				   &device_tree_subsys.su_group);
++
++	return configfs_register_subsystem(&device_tree_subsys);
++}
++late_initcall(overlay_configfs_init);

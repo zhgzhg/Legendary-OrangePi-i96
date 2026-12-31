@@ -1,0 +1,11 @@
+[Unit]
+Description=Device tree overlays from /etc/i96-overlays
+ConditionDirectoryNotEmpty=/etc/i96-overlays
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'exec /usr/local/sbin/i96-overlay load /etc/i96-overlays/*'
+
+[Install]
+WantedBy=multi-user.target

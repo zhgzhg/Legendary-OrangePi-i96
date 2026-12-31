@@ -18,6 +18,7 @@ for d in /sys/class/net/[ew]*; do
 done
 echo "bluetooth $(rfkill list bluetooth 2>/dev/null | sed -n 's/.*Soft blocked: //p' | sed 's/yes/off/; s/no/on/')"
 echo "cpu       $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null) kHz"
+echo "swap      $(swapon --show=NAME,SIZE,USED --noheadings | xargs), zswap $(cat /sys/module/zswap/parameters/enabled 2>/dev/null)"
 echo "problems in the kernel log:"
 dmesg | grep -iE 'oops|BUG:|WARNING:|panic|call trace|I/O error|EXT4-fs error|mmc.*(error|timeout)|VBUS_ERROR|three-strikes|reset full|tx timeout|Unknown symbol|modem (handshake|down)|v_usb|Failed to initialize' |
 	grep -v 'Command line\|panic=' | cut -c1-160 | sort -k2 | uniq -c -f1 | head -20

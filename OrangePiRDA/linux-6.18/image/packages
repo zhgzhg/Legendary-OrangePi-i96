@@ -12,7 +12,7 @@ net-tools iputils-ping openssh-server curl can-utils
 bluez bluez-alsa-utils libasound2-plugin-bluez mpg123
 # hardware
 usbutils lshw gpiod python3-libgpiod i2c-tools python3-smbus alsa-utils
-u-boot-tools trace-cmd
+u-boot-tools trace-cmd device-tree-compiler
 # tools and development
 vim git rsync xz-utils unzip build-essential pkg-config cmake autoconf libtool
 python3-dev python3-pip python3-setuptools python3-venv libnl-genl-3-dev

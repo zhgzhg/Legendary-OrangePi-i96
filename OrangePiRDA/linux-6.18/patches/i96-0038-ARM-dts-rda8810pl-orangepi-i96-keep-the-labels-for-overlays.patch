@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 12:19:37 +0200
+Subject: [PATCH] ARM: dts: rda8810pl-orangepi-i96: keep the labels for
+ overlays
+
+An overlay can then refer to &spi2 or &gpiod.
+---
+ arch/arm/boot/dts/unisoc/Makefile | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/Makefile b/arch/arm/boot/dts/unisoc/Makefile
+index dba5cd8..aa1bfa0 100644
+--- a/arch/arm/boot/dts/unisoc/Makefile
++++ b/arch/arm/boot/dts/unisoc/Makefile
+@@ -1,4 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
++# Overlays refer to the labels
++DTC_FLAGS_rda8810pl-orangepi-i96 := -@
++
+ dtb-$(CONFIG_ARCH_RDA) += \
+ 	rda8810pl-orangepi-2g-iot.dtb \
+ 	rda8810pl-orangepi-i96.dtb

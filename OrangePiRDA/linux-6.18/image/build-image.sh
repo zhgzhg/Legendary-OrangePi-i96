@@ -90,7 +90,7 @@ for g in sudo adm audio video plugdev netdev dialout gpio i2c spi; do
 done
 echo 'root:orangepi' | chpasswd
 echo 'orangepi:orangepi' | chpasswd
-systemctl enable grow-rootfs.service ssh-hostkeys.service
+systemctl enable grow-rootfs.service ssh-hostkeys.service swapfile.service i96-overlays.service
 SETUP
 chroot "$ROOT" /bin/bash /tmp/setup
 rm -f "$ROOT/usr/sbin/policy-rc.d" "$ROOT/etc/dpkg/dpkg.cfg.d/build"
@@ -102,7 +102,7 @@ rm -rf "$ROOT"/var/log/apt/* "$ROOT"/var/cache/debconf/*-old
 find "$ROOT/var/lib/apt/lists" -type f -delete
 # Empty, not missing: every board then makes its own at the first boot
 : > "$ROOT/etc/machine-id"; rm -f "$ROOT/var/lib/dbus/machine-id"
-mkdir -p "$ROOT/media/boot"
+mkdir -p "$ROOT/media/boot" "$ROOT/etc/i96-overlays"
 
 step "kernel"
 REL=$(ls "$KERNEL/modules")

@@ -59,7 +59,10 @@ both passwords:
 
 ## Docker Instructions
 
-Docker will run on the image as of V1.36. It requires the following
+With Debian 13 and Linux 6.18, Docker
+[works without changes](OrangePiRDA/linux-6.18/README.md#docker).
+
+On Debian 11, Docker will run on the image as of V1.36. It requires the following
 change so that you don't get a service startup error:
 
 ```bash

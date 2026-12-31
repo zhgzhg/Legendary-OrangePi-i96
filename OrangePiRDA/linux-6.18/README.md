@@ -11,6 +11,8 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | Camera, NAND |
 | SPI and I2C on the 40-pin header (I2C only tested without a device) | |
 | LEDs, CPU frequency scaling | |
+| CAN modules with an MCP2515 (driver only tested without a module) | |
+| Swap file with compression in memory (zswap), Docker | |
 | Serial console, restart | |
 
 The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, and about 1.4 MB/s from WiFi.
@@ -19,13 +21,13 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, a fix for webcams, GPIO, SPI, I2C, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, a fix for webcams, GPIO, SPI, I2C, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
-- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth and USB were measured, with the tools for it
+- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, swap and SD card were measured, with the tools for it
 
 ## Building
 
@@ -148,6 +150,49 @@ The SPI port of the 40-pin header is `/dev/spidev0.0`. Users in the group `spi` 
 |---|---|---|---|---|
 | 96Boards name | SPI0_SCLK | SPI0_DIN (MISO) | SPI0_CS | SPI0_DOUT (MOSI) |
 | GPIO | A2 | A4 | A6 | A3 |
+
+### Device tree overlays
+
+Linux only finds a chip on the 40-pin header, such as a CAN controller, when a device tree overlay describes it. `i96-overlay` loads overlays, as source text (`.dts`) or compiled (`.dtbo`):
+
+    sudo i96-overlay load my-chip.dts                       # until the next start
+    sudo i96-overlay list
+    sudo i96-overlay unload my-chip
+
+All files in `/etc/i96-overlays` are loaded at each start. `/usr/local/share/i96-overlays` has an example.
+
+### CAN
+
+The example `mcp2515.dts` is for a module with an MCP2515:
+
+| Module | SCK | SO | CS | SI | INT |
+|---|---|---|---|---|---|
+| Pin | 8 | 10 | 12 | 14 | 26 |
+
+The signals of the board are 2.8 V, and it must never get more. A module for 5 V needs level shifters. Set `clock-frequency` in the file to the crystal of the module, which is often 8 MHz instead of 16. Then:
+
+    sudo cp /usr/local/share/i96-overlays/mcp2515.dts /etc/i96-overlays/
+    sudo i96-overlay load /etc/i96-overlays/mcp2515.dts
+    sudo ip link set can0 up type can bitrate 500000
+    candump can0
+
+`/dev/spidev0.0` is gone while the overlay is loaded.
+
+### Swap
+
+The first start creates `/swapfile` with a quarter of the free space, 512 MB at most. The kernel compresses swapped memory and keeps it in RAM (zswap, up to 20 % of the RAM). Only when that is full does it write to the SD card. To do without the swap file:
+
+    sudo systemctl disable --now swapfile
+    sudo rm /swapfile
+
+[The measurements](tools/MEASURING.md#swap) show why these settings were chosen.
+
+### Docker
+
+    sudo apt install --no-install-recommends docker.io docker-cli iptables
+    sudo docker run --rm busybox uname -m
+
+Docker needs no other settings. Limits for memory and CPU work, but a container cannot be tied to certain CPUs (`--cpuset-cpus`), because the board has only one. It needs patience: on the tested board the installation took 10 minutes, and starting a container 35 to 75 seconds. Programs waited for the SD card about two thirds of that time, because [this card is slow with small writes](tools/MEASURING.md#sd-card).
 
 ### The 3.10 kernel
 

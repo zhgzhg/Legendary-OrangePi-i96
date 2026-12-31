@@ -1,0 +1,43 @@
+#!/bin/sh
+# Load device tree overlays, which describe chips on the 40-pin header:
+#
+#   i96-overlay load FILE.dts|FILE.dtbo ...   until the next start
+#   i96-overlay unload NAME ...               NAME is FILE without its ending
+#   i96-overlay list
+#
+# At each start, i96-overlays.service loads all files in /etc/i96-overlays.
+# Examples are in /usr/local/share/i96-overlays.
+config=/sys/kernel/config/device-tree/overlays
+fail() { echo "i96-overlay: $*" >&2; exit 1; }
+[ -d $config ] || fail "this kernel cannot load overlays"
+command=$1; [ $# = 0 ] || shift
+result=0
+case $command in
+load)
+	[ $# -gt 0 ] || fail "which file?"
+	for file; do
+		[ -f "$file" ] || { echo "$file: no such file" >&2; result=1; continue; }
+		name=$(basename "$file"); name=${name%.*}
+		if [ -d "$config/$name" ]; then
+			echo "$name: is loaded already" >&2; result=1; continue
+		fi
+		case $file in
+		*.dts) binary=$(mktemp) && dtc -q -@ -I dts -O dtb -o "$binary" "$file" ||
+			{ rm -f "$binary"; echo "$name: has an error" >&2; result=1; continue; } ;;
+		*) binary=$file ;;
+		esac
+		mkdir "$config/$name" && cat "$binary" > "$config/$name/dtbo"
+		[ "$binary" = "$file" ] || rm -f "$binary"
+		status=$(cat "$config/$name/status")
+		echo "$name: $status"
+		[ "$status" = applied ] || { rmdir "$config/$name"; result=1; }
+	done ;;
+unload)
+	[ $# -gt 0 ] || fail "which one?"
+	for name; do rmdir "$config/$name" || result=1; done ;;
+list)
+	ls $config ;;
+*)
+	sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac
+exit $result

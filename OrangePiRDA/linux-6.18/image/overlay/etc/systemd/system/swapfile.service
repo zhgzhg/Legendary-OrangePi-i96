@@ -1,0 +1,12 @@
+[Unit]
+Description=Swap file
+After=grow-rootfs.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/swapfile
+ExecStop=-/usr/sbin/swapoff /swapfile
+
+[Install]
+WantedBy=multi-user.target

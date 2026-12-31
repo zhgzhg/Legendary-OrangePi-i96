@@ -77,3 +77,5 @@ i96-0033-misc-rda-mdsys-add-the-supply-of-the-LCD-pins-as-a-regulator.patch
 i96-0034-gpio-rda-change-the-direction-of-one-line-only.patch
 i96-0035-gpio-rda-make-unused-outputs-of-the-bootloader-inputs.patch
 i96-0036-ARM-dts-rda8810pl-orangepi-i96-start-with-pins-3-and-9-as-inputs.patch
+i96-0037-of-load-device-tree-overlays-from-user-space.patch
+i96-0038-ARM-dts-rda8810pl-orangepi-i96-keep-the-labels-for-overlays.patch

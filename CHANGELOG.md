@@ -19,12 +19,16 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Linux 6.18: CPU frequency scaling with 329, 395, 494 and 988 MHz.
 - Linux 6.18: GPIO on the 40-pin header. The pins switch to GPIO when a program asks for them, except for those that SPI, I2C or a serial port uses. They are called `PIN_3` to `PIN_34`, and the numbers in `/sys/class/gpio` are those of the 3.10 kernel.
 - Linux 6.18: the two I2C ports of the 40-pin header, as `/dev/i2c-1` (pins 15 and 17) and `/dev/i2c-2` (pins 19 and 21).
+- Linux 6.18: device tree overlays, which describe a chip on the 40-pin header without building the kernel again. The command `i96-overlay` loads and unloads them, and those in `/etc/i96-overlays` are loaded at each start.
+- Linux 6.18: CAN, with drivers for the MCP2515, MCP2518FD and USB adapters (`gs_usb`, `slcan`), and an example overlay for a module with an MCP2515. Only tested without a module so far.
+- Linux 6.18: the kernel options that Docker needs, except `CPUSETS`, which needs more than one CPU. Docker 26 from Debian 13 runs containers with networking, published ports and limits for memory and CPU.
+- Debian 13: a swap file of up to 512 MB, created at the first start. The kernel compresses swapped memory in RAM first (zswap), and writes to the SD card only when that is full. In a test with 210 MB in use, the board kept working and wrote nothing to the card; without zswap it wrote 80 MB and stopped answering.
 - Debian 13: WiringPi and its `gpio` command, from [zhgzhg/WiringOP-i96](https://github.com/zhgzhg/WiringOP-i96). It now works with both kernels and with all 30 GPIO pins, including interrupts, software PWM, SPI and I2C. The LEDs have numbers too: wPi 32, 33 and 35.
 - Debian 13: the Python library OPi.GPIO, from [Farnsworth9qc/OPi.GPIO](https://github.com/Farnsworth9qc/OPi.GPIO), and access to the GPIO pins for users in the group `gpio`.
 - Linux 6.18: the three green LEDs as `green:led2`, `green:led3` and `green:led5`, and the general purpose outputs.
 - Documentation: a [diagram of the 40-pin header](README.md#40-pin-header) with all pin numbers, the voltage (2.8 V), the pins that need care and the numbers of the LEDs, and a warning about the wrong pinout picture on orangepi.org.
-- Documentation: how the crystal, WiFi, Bluetooth and USB were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
-- Tools: `clock_ppm.py`, `radio_watch.py`, `bt_speed.py` and `bt_split.py` for these measurements, and `regdump.py`, which prints hardware registers.
+- Documentation: how the crystal, WiFi, Bluetooth, USB, swap and the SD card were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
+- Tools: `clock_ppm.py`, `radio_watch.py`, `bt_speed.py`, `bt_split.py` and `sd_writes.py` for these measurements, and `regdump.py`, which prints hardware registers.
 - Tools: two skills for AI coding agents such as Claude Code, in [`.claude/skills`](.claude/skills). `i96-serial-console` runs commands, copies files and starts test kernels over the serial console, and corrects the characters that the console loses. `i96-test-kernel` installs a kernel over the network and checks it. Their scripts also work without an agent.
 - This changelog.
 

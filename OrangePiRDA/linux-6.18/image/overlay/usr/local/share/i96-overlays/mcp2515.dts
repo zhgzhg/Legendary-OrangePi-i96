@@ -1,0 +1,41 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * A CAN module with an MCP2515 on the 40-pin header:
+ *
+ *   SCK pin 8, SO pin 10, CS pin 12, SI pin 14, INT pin 26
+ *
+ * The signals of the board are 2.8 V, and it must never get more. Modules
+ * for 5 V need level shifters.
+ *
+ * Replaces /dev/spidev0.0 with the network interface can0:
+ *
+ *   ip link set can0 up type can bitrate 500000
+ */
+&pinmux_d {
+	mcp2515_int: mcp2515-int-pins {
+		pinctrl-single,bits = <0x0 0x4 0x4>;
+	};
+};
+
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	spidev@0 {
+		status = "disabled";
+	};
+
+	can@0 {
+		compatible = "microchip,mcp2515";
+		reg = <0>;
+		spi-max-frequency = <10000000>;
+		/* The crystal of the module, often 8000000 */
+		clock-frequency = <16000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&mcp2515_int>;
+		/* GPIO_D2 (pin 26), low level */
+		interrupts-extended = <&gpiod 2 8>;
+	};
+};

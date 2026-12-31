@@ -1,0 +1,18 @@
+#!/bin/sh
+# Create the swap file at the first start, and use it. The kernel compresses
+# swapped memory in RAM first (zswap) and writes to the card only when that
+# is full. "systemctl disable --now swapfile" switches the swap file off.
+set -e
+file=/swapfile
+if [ ! -e $file ]; then
+	# A quarter of the free space, 512 MB at most
+	size=$(($(df --output=avail -m / | tail -1) / 4))
+	[ $size -le 512 ] || size=512
+	[ $size -ge 64 ] || { echo "The card is too full for a swap file"; exit 0; }
+	rm -f $file.new
+	fallocate -l ${size}M $file.new
+	chmod 600 $file.new
+	mkswap -q $file.new
+	mv $file.new $file
+fi
+swapon $file

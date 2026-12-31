@@ -1,4 +1,4 @@
-# How the clock, WiFi, Bluetooth and USB were measured
+# How the clock, WiFi, Bluetooth, USB, swap and SD card were measured
 
 These tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
 
@@ -8,6 +8,7 @@ These tools need nothing but the Debian 13 image. Copy them to the board and run
 | `radio_watch.py` | every pause of WiFi and Bluetooth, and WiFi's delay and speed |
 | `bt_speed.py` | how fast and how evenly Bluetooth sends |
 | `bt_split.py` | shows and changes how WiFi and Bluetooth share the radio |
+| `sd_writes.py` | how long the SD card needs for small writes |
 
 ## The crystal
 
@@ -85,6 +86,46 @@ These made no difference: WiFi or Bluetooth off, the CPU's speed, the PHY's cloc
 One PLL value (register 0x89 = 0x7441) stopped the errors on an idle port, but also nearly all transfers. An idle port is not enough of a test.
 
 The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete.
+
+## Swap
+
+A small C program filled its memory with pages copied from other running programs, so that they compressed like real ones. Then it read and changed one page after the other, 95 % of them in a "hot" part. It counted how many pages it got through in a second, and `/proc/vmstat` and `/sys/block/mmcblk0/stat` told what went to the card.
+
+The compressors, with 28 MB of real memory in a `zram` device:
+
+| | lzo | lzo-rle | lz4 | zstd |
+|---|---|---|---|---|
+| Compressed to | 40 % | 41 % | 42 % | 30 % |
+| Store | 31 MB/s | 30 MB/s | 31 MB/s | 8 MB/s |
+| Load | 80 MB/s | 85 MB/s | 84 MB/s | 26 MB/s |
+
+A program that uses 210 MB, 110 MB of it often, on a board with 221 MB. Linux read one page at a time from the swap, except in the last row:
+
+| | Pages per second | Written to the card |
+|---|---|---|
+| zswap with lzo | 112,000 | 0 MB |
+| zswap with lzo-rle | 59,000 | 0 MB |
+| zswap with zstd | 4,100 | 0 MB |
+| zswap with lzo, and its shrinker | 680 | 13 MB |
+| No zswap | did not finish, SSH did not answer | 80 MB |
+
+These are single runs, and the numbers vary a lot from run to run: with the settings of the first row, two later runs gave 17,000 and 56,000. The differences to the last three rows are large enough to count, the one between lzo and lzo-rle is not.
+
+`vm.page-cluster` is how many neighbours Linux fetches with each swapped page. The default of 8 pages gave 2 and 458 pages per second, one page at a time 17,000 and 56,000. The image therefore sets it to 0, which means one page.
+
+With 270 MB in use, everything was slow (at most 140 pages per second). zswap makes the memory go further, but does not replace it.
+
+## SD card
+
+Programs that install packages, and also Docker, write a little and then wait for the card, many times over. `sd_writes.py` measures that. This is the result of the tested card, which is sold as class 10:
+
+       size  fastest   median  slowest ms    MB/s
+       4 KB     53.7    103.6    104.4      0.05
+      16 KB     54.2     54.4    207.6      0.25
+      64 KB     57.2     57.4    161.2      0.91
+     512 KB     97.9     98.9    162.9      4.65
+
+Nearly every write takes 50 or 100 ms longer than its data needs. The pause comes from the card: it accepts the first 512 bytes at once and then reports that it is busy. The pause was the same at a bus clock of 25, 12.5 and 6.25 MHz, and also after `fstrim`. Sometimes this card stood still for seconds. No other card was measured, so compare yours before you blame the board.
 
 ## What led to wrong results
 
