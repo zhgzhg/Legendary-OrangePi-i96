@@ -6,7 +6,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 |---|---|
 | SD card, including TRIM | Camera, NAND |
 | USB host at 12 Mbit/s (Ethernet, card reader, webcam and wireless mouse tested) | Audio on the 40-pin header (I2S) |
-| The board as a keyboard, mouse, network adapter or serial port of a PC | WiFi as an access point (not tested) |
+| The board as a keyboard, mouse, network adapter or serial port of a PC | WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
 | WiFi as a client | Bluetooth headset microphones |
 | Bluetooth, for example speakers | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
@@ -69,6 +69,12 @@ A connected speaker is the ALSA device `bluealsa`:
 WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed while a Bluetooth device is connected but silent, and reaches about 60 kB/s while music plays. When WiFi data arrives in bursts, the music can pause for 0.2 to 0.6 seconds. Internet radio over WiFi does this every few seconds, over USB Ethernet it does not.
 
 The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time.
+
+### No WiFi access point
+
+The board cannot be a WiFi access point (hotspot), with any kernel. The firmware in the ROM of its RDA5991G chip calls itself `Compiled for mode: BSS/IBSS STA`: it can join a network, but it has no code that lets another device join. The chip confirms all settings for an access point and then sends nothing.
+
+The WiFi driver therefore offers only the client mode, and `nmcli dev wifi hotspot` answers `Device 'wlan0' supports neither AP nor Ad-Hoc mode`. For a hotspot you need a USB WiFi adapter whose driver supports it. This kernel does not contain such drivers yet.
 
 ### USB
 

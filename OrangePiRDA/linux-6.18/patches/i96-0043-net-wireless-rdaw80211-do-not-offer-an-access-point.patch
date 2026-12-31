@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 16:25:41 +0200
+Subject: [PATCH] net: wireless: rdaw80211: do not offer an access point
+
+The driver told cfg80211 that it can be an access point. NetworkManager,
+hostapd and wpa_supplicant started one without any error, but nothing was
+ever on the air.
+
+The chip cannot do it. The firmware in the ROM of the RDA5991G calls itself
+"Compiled for mode: BSS/IBSS STA". It has no code that accepts an
+association request or sends the response. WID_MAC_ROLE, which the driver
+of the manufacturer uses for the access point, sets only one bit of a
+hardware register there.
+
+Offer only the client mode, so that a request for an access point fails at
+once with a clear message.
+---
+ drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+index a9ba011..4ab23e3 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+@@ -5477,12 +5477,11 @@ static struct wiphy *wland_setup_wiphy(struct device *phydev)
+ 		| BIT(NL80211_IFTYPE_MONITOR)
+ #endif /* WLAND_MONITOR_SUPPORT */
+ 		/*
+-		 * AP mode: the ops are registered above, so advertise it.
+-		 * Without this bit cfg80211 refuses an AP request before it
+-		 * ever reaches the driver, and pvwificonnect's provisioning
+-		 * AP cannot start.
++		 * No BIT(NL80211_IFTYPE_AP), although the ops are there: the
++		 * firmware in the ROM of the RDA5991G is "Compiled for mode:
++		 * BSS/IBSS STA". It confirms WID_MAC_ROLE and all other access
++		 * point settings, but it never sends a beacon.
+ 		 */
+-		| BIT(NL80211_IFTYPE_AP)
+ #ifdef WLAND_TBD_SUPPORT
+ 		| BIT(NL80211_IFTYPE_ADHOC)
+ #endif /* WLAND_TBD_SUPPORT */

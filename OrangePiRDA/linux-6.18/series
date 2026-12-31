@@ -83,3 +83,4 @@ i96-0039-usb-musb-gadget-count-givebacks-in-busy.patch
 i96-0040-usb-musb-gadget-don-t-flush-a-waiting-RX-packet-when-queueing-a-request.patch
 i96-0041-usb-musb-rda-add-device-mode.patch
 i96-0042-ARM-dts-rda8810pl-orangepi-i96-choose-the-USB-role-at-the-start.patch
+i96-0043-net-wireless-rdaw80211-do-not-offer-an-access-point.patch

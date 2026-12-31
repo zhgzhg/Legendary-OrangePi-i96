@@ -41,6 +41,16 @@ Without a search, and without Bluetooth, no packet was lost, and an answer took 
 
 During a download the pings wait in the router's queue. With music and a download at the same time they took 5 seconds, so the pauses listed then say little about the radio.
 
+### The access point
+
+The chip has no access point mode. This is how that was found:
+
+1. NetworkManager started a hotspot without an error, and `iw` showed the type `AP`. A PC next to the board found many other networks, but never this one.
+2. The chip was started with the role (`WID_MAC_ROLE`) that the manufacturer's driver uses for an access point, with and without the firmware patches, a fixed channel and power saving. It confirmed each setting and still sent nothing.
+3. The chip's ROM and RAM were copied through two of its settings: write an address to WID `0x201E`, then read 4 bytes from WID `0x201F`. The ROM contains the text `Compiled for mode: BSS/IBSS STA`. Its code handles no association request and builds no association response, and the role changes only one bit of a hardware register.
+
+As a check of the method, the same PC did find an ad hoc network that the chip sent during these tests. The chip stopped answering soon after, so the driver does not offer that mode either.
+
 ## Bluetooth
 
 While music plays, `radio_watch.py` also shows how evenly Bluetooth sends. The chip reports each packet that the other device has received, so a pause in these reports is a pause on the air. Music in the usual quality (SBC, 44.1 kHz) is a steady 165 packets per second. A speaker's own buffer hides short pauses.
