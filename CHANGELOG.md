@@ -21,6 +21,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Documentation: the layout and the voltage (2.8 V) of the 40-pin header, with a warning about the wrong pinout picture on orangepi.org.
 - Documentation: how the crystal, WiFi, Bluetooth and USB were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
 - Tools: `clock_ppm.py`, `radio_watch.py`, `bt_speed.py` and `bt_split.py` for these measurements, and `regdump.py`, which prints hardware registers.
+- Tools: two skills for AI coding agents such as Claude Code, in [`.claude/skills`](.claude/skills). `i96-serial-console` runs commands, copies files and starts test kernels over the serial console, and corrects the characters that the console loses. `i96-test-kernel` installs a kernel over the network and checks it. Their scripts also work without an agent.
 - This changelog.
 
 ### Changed
@@ -45,7 +46,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Added
 
-- A driver for SR9700 / QF9700 USB Ethernet adapters, including those that first show up as a virtual CD drive. It is built as a module.
+- A driver for SR9700 / QF9700 USB Ethernet adapters, including those that first show up as a virtual CD drive (`0fe6:9702`). It is built as a module.
 - GitHub Actions that build the release images and the kernel, and publish them for a version tag.
 
 ### Changed
@@ -54,7 +55,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Fixed
 
-- USB devices that were already plugged in at power-on were not always found. The USB driver now waits up to 1 second for the supply to settle.
+- USB devices that were already plugged in at power-on were not always found (`VBUS_ERROR` in `dmesg`), because the USB driver waited only 1 to 10 ms for the 5 V of the port, which needs about 200 ms with a device attached. The driver now waits up to 1 second.
 
 ## [1.37] - 2023-03-22
 
@@ -168,7 +169,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Added
 
-- The packages `wireless-tools`, `lshw`, `haveged`, `libnl-3-dev` and `libnl-genl-3-dev`.
+- The packages `wireless-tools`, `lshw`, `libnl-3-dev` and `libnl-genl-3-dev`, and `haveged`, which supplies enough entropy for random numbers.
 
 ### Changed
 
@@ -190,7 +191,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Fixed
 
-- The SD card driver supports the high-speed mode correctly.
+- The SD card driver supports the high-speed mode correctly. `sudo cat /sys/kernel/debug/mmc0/ios` shows the mode in use.
 - TRIM (`fstrim`) works.
 
 ## [1.19] - 2022-09-23
@@ -275,7 +276,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Added
 
-- The package `crda`, and instructions for setting the regulatory domain (`REGDOMAIN`).
+- The package `crda`, and instructions for setting the regulatory domain (`REGDOMAIN`). WiFi was unreliable without them.
 
 ## [1.7] - 2022-09-02
 
@@ -319,7 +320,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 ### Added
 
 - The script `gpio_fixup.sh` by patb, which corrects the GPIO pins at the start.
-- A replacement for the `gpio` tool.
+- The tool `opio` by patb, a replacement for the `gpio` tool of WiringPi.
 
 ### Fixed
 
@@ -339,7 +340,8 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Fixed
 
-- Sound and the UART are corrected, with pull requests from the official Orange Pi repository.
+- The image did not start a second time, because the chip hangs when it plays or records sound with invalid settings, and restoring the sound settings at the start did that. The sound driver now refuses invalid settings. Thanks to GMMan ([OrangePiRDA_kernel PR #2](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/pull/2)).
+- The serial console could stop accepting input after pasting text, because the serial driver never cleared the error of a full receive buffer. It now clears it after every interrupt. Thanks to GMMan ([OrangePiRDA_kernel PR #3](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/pull/3)).
 
 ## [1.0] - 2022-08-23
 
@@ -348,7 +350,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - The first release, with Debian 11 (bullseye) and Linux 3.10.
 - High speed (480 Mbit/s) on the USB port, which the manufacturer's kernel switches off.
 
-[unreleased]: https://github.com/zhgzhg/Legendary-OrangePi-i96/compare/1.38...HEAD
+[Unreleased]: https://github.com/zhgzhg/Legendary-OrangePi-i96/compare/1.38...HEAD
 [1.38]: https://github.com/zhgzhg/Legendary-OrangePi-i96/releases/tag/1.38
 [1.37]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.37
 [1.36]: https://github.com/TheRemote/Legendary-OrangePi-i96/releases/tag/1.36

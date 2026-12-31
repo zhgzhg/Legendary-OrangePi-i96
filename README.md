@@ -7,31 +7,6 @@ Each release also contains its kernel (zImage and modules) on its own, which ins
 <br>
 The original author's blog post that birthed this image is located at <a href="https://jamesachambers.com/orange-pi-i96-getting-started-guide/">https://jamesachambers.com/orange-pi-i96-getting-started-guide/</a>.<br>
 <br>
-<h2>Fixes</h2>
-<ol>
-  <li>Adds fixed version of WiringPi tool as well as an altenative tool "opio" and fixes GPIO pin assignments</li>
-  <li>Adds spidev interface to access SPI over the GPIO pins</li>
-  <li>Adds OPi.GPIO library (able to drive SPI devices such as the Waveshare e-ink display)</li>
-  <li>Adds ntp to assist with fixing time on first startup -- use "sudo ntpd -gq" to force a time sync once you've set your correct timezone (sudo dpkg-reconfigure tzdata)</li>
-  <li>Adds ability to use the i96 as a HID device (mouse/keyboard emulation)</li>
-  <li>Add CAN module support (MCP251x tested so far)</li>
-  <li>Fixed SD card port to support "High Speed" timing mode (can be seen with sudo cat /sys/kernel/debug/mmc0/ios)</li>
-  <li>Fixed Docker support (see Docker section below)</li>
-  <li>Fixed TRIM support (sudo fstrim -av)</li>
-  <li>Fixed notorious WiFi issues caused by missing crda package and no regulatory domain set (see first startup instructions to set REGDOMAIN)</li>
-  <li>Fixed Bluetooth and set it up to work at startup using bluetooth patchram utility</li>
-  <li>Fixed wireless and bluetooth MAC addresses changing each startup</li>
-  <li>Fixed USB port to allow "High Speed" USB devices instead of locking them to "Full Speed"</li>
-  <li>Fixed buggy UART not resetting properly which often breaks copying/pasting through a serial terminal</li>
-  <li>Fixed sound issues that would prevent rebooting the system successfully after first startup</li>
-  <li>Fixed GPIO permissions errors on startup</li>
-  <li>Fixed low entropy (random numb er) issues by installing haveged service</li>
-  <li>Fixed orangepi user missing group membership for audio, bluetooth, netdev, gpio</li>
-  <li>Adds support for SR9700 / QF9700 USB 1.1 Ethernet adapters, including the 0fe6:9702 variant with a built-in driver CD (sr9700 module)</li>
-  <li>Fixed USB port shutting down (VBUS_ERROR in dmesg) when a device is already plugged in at boot: the kernel now waits up to 1 s for the port's 5V supply (VBUS) to come up, which takes ~200 ms with a device attached, instead of 1-10 ms</li>
-  <li>Switched APT to Freexian's Extended LTS repository, as Debian's own support for Debian 11 ended on 31 August 2026 (see Debian 11 Extended LTS below for existing installs)</li>
-</ol>
-
 <h2>First Startup Instructions</h2>
 Log in as orangepi / orangepi or root / orangepi and change both passwords:
 <pre>passwd
