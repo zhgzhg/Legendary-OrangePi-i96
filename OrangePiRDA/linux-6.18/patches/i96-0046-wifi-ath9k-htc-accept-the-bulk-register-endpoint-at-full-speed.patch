@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 17:27:24 +0200
+Subject: [PATCH] wifi: ath9k_htc: accept the bulk register endpoint at full
+ speed
+
+On a port with 12 Mbit/s, the AR9271 describes endpoint 4 OUT as a bulk
+endpoint, not as an interrupt endpoint as at high speed. The driver
+insisted on the latter and did not start:
+
+  usb 1-1: ath9k_htc: Device endpoint numbers are not the expected ones
+
+Accept both, and send the register commands with the matching type.
+---
+ drivers/net/wireless/ath/ath9k/hif_usb.c | 32 ++++++++++++++++++++----
+ 1 file changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath9k/hif_usb.c b/drivers/net/wireless/ath/ath9k/hif_usb.c
+index bafa82d..40ee596 100644
+--- a/drivers/net/wireless/ath/ath9k/hif_usb.c
++++ b/drivers/net/wireless/ath/ath9k/hif_usb.c
+@@ -97,6 +97,25 @@ static void hif_usb_regout_cb(struct urb *urb)
+ 	kfree(cmd);
+ }
+ 
++/*
++ * At high speed, the register OUT endpoint is an interrupt endpoint. At full
++ * speed the AR9271 describes it as a bulk endpoint.
++ */
++static struct usb_host_endpoint *hif_usb_reg_out_ep(struct usb_device *udev)
++{
++	return usb_pipe_endpoint(udev, usb_sndbulkpipe(udev, USB_REG_OUT_PIPE));
++}
++
++static unsigned int hif_usb_reg_out_pipe(struct usb_device *udev)
++{
++	struct usb_host_endpoint *ep = hif_usb_reg_out_ep(udev);
++
++	if (ep && usb_endpoint_xfer_bulk(&ep->desc))
++		return usb_sndbulkpipe(udev, USB_REG_OUT_PIPE);
++
++	return usb_sndintpipe(udev, USB_REG_OUT_PIPE);
++}
++
+ static int hif_usb_send_regout(struct hif_device_usb *hif_dev,
+ 			       struct sk_buff *skb)
+ {
+@@ -118,7 +137,7 @@ static int hif_usb_send_regout(struct hif_device_usb *hif_dev,
+ 	cmd->hif_dev = hif_dev;
+ 
+ 	usb_fill_int_urb(urb, hif_dev->udev,
+-			 usb_sndintpipe(hif_dev->udev, USB_REG_OUT_PIPE),
++			 hif_usb_reg_out_pipe(hif_dev->udev),
+ 			 skb->data, skb->len,
+ 			 hif_usb_regout_cb, cmd, 1);
+ 
+@@ -1349,19 +1368,22 @@ static int send_eject_command(struct usb_interface *interface)
+ static int ath9k_hif_usb_probe(struct usb_interface *interface,
+ 			       const struct usb_device_id *id)
+ {
+-	struct usb_endpoint_descriptor *bulk_in, *bulk_out, *int_in, *int_out;
++	struct usb_endpoint_descriptor *bulk_in, *bulk_out, *int_in;
+ 	struct usb_device *udev = interface_to_usbdev(interface);
+ 	struct usb_host_interface *alt;
++	struct usb_host_endpoint *reg_out;
+ 	struct hif_device_usb *hif_dev;
+ 	int ret = 0;
+ 
+ 	/* Verify the expected endpoints are present */
+ 	alt = interface->cur_altsetting;
+-	if (usb_find_common_endpoints(alt, &bulk_in, &bulk_out, &int_in, &int_out) < 0 ||
++	reg_out = hif_usb_reg_out_ep(udev);
++	if (usb_find_common_endpoints(alt, &bulk_in, &bulk_out, &int_in, NULL) < 0 ||
+ 	    usb_endpoint_num(bulk_in) != USB_WLAN_RX_PIPE ||
+ 	    usb_endpoint_num(bulk_out) != USB_WLAN_TX_PIPE ||
+ 	    usb_endpoint_num(int_in) != USB_REG_IN_PIPE ||
+-	    usb_endpoint_num(int_out) != USB_REG_OUT_PIPE) {
++	    !reg_out || !(usb_endpoint_is_int_out(&reg_out->desc) ||
++			  usb_endpoint_is_bulk_out(&reg_out->desc))) {
+ 		dev_err(&udev->dev,
+ 			"ath9k_htc: Device endpoint numbers are not the expected ones\n");
+ 		return -ENODEV;
+@@ -1412,7 +1434,7 @@ static void ath9k_hif_usb_reboot(struct usb_device *udev)
+ 	if (!buf)
+ 		return;
+ 
+-	ret = usb_interrupt_msg(udev, usb_sndintpipe(udev, USB_REG_OUT_PIPE),
++	ret = usb_interrupt_msg(udev, hif_usb_reg_out_pipe(udev),
+ 			   buf, 4, NULL, USB_MSG_TIMEOUT);
+ 	if (ret)
+ 		dev_err(&udev->dev, "ath9k_htc: USB reboot failed\n");

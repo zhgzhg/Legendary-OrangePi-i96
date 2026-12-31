@@ -569,7 +569,7 @@ def main():
     elif a.do == 'key':
         b.send(KEYS[a.key])
     else:
-        secs = a.timeout or (3600 if a.power_cycle else 90)
+        secs = a.timeout or (3600 if a.power_cycle else 180)     # some services stop only after 90 s
         if a.do == 'uboot':
             if not b.in_uboot():
                 b.stop_boot(not a.power_cycle, secs)

@@ -84,3 +84,8 @@ i96-0040-usb-musb-gadget-don-t-flush-a-waiting-RX-packet-when-queueing-a-request
 i96-0041-usb-musb-rda-add-device-mode.patch
 i96-0042-ARM-dts-rda8810pl-orangepi-i96-choose-the-USB-role-at-the-start.patch
 i96-0043-net-wireless-rdaw80211-do-not-offer-an-access-point.patch
+i96-0044-usb-musb-host-keep-the-data-toggles-right-when-endpoints-change-over.patch
+i96-0045-usb-musb-rda-let-the-hub-driver-switch-the-port-off-and-on.patch
+i96-0046-wifi-ath9k-htc-accept-the-bulk-register-endpoint-at-full-speed.patch
+i96-0047-wifi-rtw88-usb-write-the-RTL8812A-s-beacon-by-registers-at-full-speed.patch
+i96-0048-usb-musb-rda-restart-the-port-after-babble.patch

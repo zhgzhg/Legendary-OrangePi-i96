@@ -3,7 +3,7 @@
 #
 #   I96_HOST=<address> check-network.sh
 #
-# Normal with an SR9700 / QF9700 adapter: no loss, 1 ms, about 570 kB/s in
+# Normal with an SR9700 / QF9700 adapter: no loss, 1 ms, about 500 kB/s in
 # both directions (0.75 MB/s without SSH), no errors, the data unchanged.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)

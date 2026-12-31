@@ -53,16 +53,21 @@ The other position of the board's DIP switch gives a network without any adapter
 
 | Device | Check | Normal |
 |---|---|---|
-| SR9700 / QF9700 | `check-network.sh` | no loss, 1 ms, 570 kB/s through SSH, data unchanged |
+| SR9700 / QF9700 | `check-network.sh` | no loss, 1 ms, about 500 kB/s through SSH, data unchanged |
 | Card reader | read 100 MB twice with `dd ... iflag=direct`, compare the checksums | 0.9 to 1.0 MB/s, no I/O errors |
-| Webcam | `scripts/check-webcam.py`, runs on the board | about 6 pictures per second at 320x240 and 15 at 160x120, none damaged |
+| Webcam | `scripts/check-webcam.py`, runs on the board | about 6 pictures per second at 320x240 and 15 at 160x120, none damaged. In the dark the camera sends only 2 to 4, so turn on a light first |
 | Mouse | `scripts/check-mouse.py`, runs on the board | the clicks as counted by the user, one report every 8 ms while moving |
 | Board as a USB device | `i96-usb-device start input net`, then `key f13`, `move 40 0` and `check-network.sh` | the PC gets all of them, 630 kB/s to the board and 310 kB/s from it |
 | WiFi | download over `wlan0`, `tools/radio_watch.py` | about 1.4 MB/s; some lost packets are normal for this board |
+| USB WiFi adapter | `scripts/check-usb-wifi.sh`, runs on the board; `ap` starts a hotspot, then a phone downloads a file with a new name, and is pinged while its screen is off | 0.5 to 0.8 MB/s, at least 50 of 60 pings, no `VBUS_ERROR`, no `error beacon valid`. A network that a PC finds is no proof of beacons |
 | 40-pin header | `scripts/check-gpio.py`, runs on the board, only while **nothing is connected to the header** | 93 pin tests, 0 faults |
 | SD card | write and read 12 MB with `sync`, `fstrim -v /` | 5 s, no `mmc` errors |
 
 [`tools/MEASURING.md`](../../../OrangePiRDA/linux-6.18/tools/MEASURING.md) has the methods and the results so far.
+
+To restart the device in the USB port without hands, switch the port's 5 V off and on:
+
+    P=$(echo /sys/bus/usb/devices/usb1/1-0:1.0/*port1); echo 1 > $P/disable; sleep 1.5; echo 0 > $P/disable
 
 Also test a start **from power-off**. The USB supply behaves differently than after a restart, and a fault there showed up only in some of the cold starts. Ask the user for several in one go.
 

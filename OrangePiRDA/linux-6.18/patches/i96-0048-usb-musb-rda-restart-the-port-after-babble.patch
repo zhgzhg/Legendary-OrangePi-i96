@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 18:44:04 +0200
+Subject: [PATCH] usb: musb: rda: restart the port after babble
+
+After babble the core ends the session and starts a new one. This controller
+then stays in the B device role, as it does after a VBUS dip, and the port is
+dead:
+
+  musb-hdrc musb-hdrc.0.auto: Babble
+  usb 1-1: USB disconnect, device number 15
+
+Check the role a bit later here too, and restart the port if it is lost.
+---
+ drivers/usb/musb/rda.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+index 0e062d7..c5ad4e0 100644
+--- a/drivers/usb/musb/rda.c
++++ b/drivers/usb/musb/rda.c
+@@ -77,7 +77,7 @@ static irqreturn_t rda_musb_interrupt(int irq, void *__hci)
+ 	struct musb *musb = __hci;
+ 	irqreturn_t ret = IRQ_NONE;
+ 	unsigned long flags;
+-	bool vbus_error;
++	bool role_error;
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 
+@@ -86,12 +86,13 @@ static irqreturn_t rda_musb_interrupt(int irq, void *__hci)
+ 	musb->int_tx = musb_readw(musb->mregs, MUSB_INTRTX);
+ 	musb->int_rx = musb_readw(musb->mregs, MUSB_INTRRX);
+ 
+-	vbus_error = musb->int_usb & MUSB_INTR_VBUSERROR;
++	/* As a host, a reset is babble. Both errors can end the host role */
++	role_error = musb->int_usb & (MUSB_INTR_VBUSERROR | MUSB_INTR_RESET);
+ 
+ 	if (musb->int_usb || musb->int_tx || musb->int_rx)
+ 		ret = musb_interrupt(musb);
+ 
+-	if (vbus_error && musb->port_mode == MUSB_HOST)
++	if (role_error && musb->port_mode == MUSB_HOST)
+ 		mod_delayed_work(system_wq, &musb_to_glue(musb)->role_work,
+ 				 msecs_to_jiffies(RDA_ROLE_CHECK_MS));
+ 
+@@ -194,7 +195,8 @@ static void rda_musb_disconnect(struct musb *musb)
+  * VBUS can dip for a moment when a device charges its capacitors. The core
+  * ignores the first errors, but after a dip of up to 1 ms this controller
+  * stays in the B device role, although its ID pin is low. The port is dead
+- * then and raises no more interrupts, so look at the role a bit later.
++ * then and raises no more interrupts, so look at the role a bit later. The same
++ * happens after babble.
+  */
+ static void rda_musb_role_work(struct work_struct *work)
+ {
+@@ -212,7 +214,7 @@ static void rda_musb_role_work(struct work_struct *work)
+ 		goto out;
+ 
+ 	dev_warn(musb->controller,
+-		 "host role lost after a VBUS error (devctl %02x), restarting the port\n",
++		 "host role lost (devctl %02x), restarting the port\n",
+ 		 devctl);
+ 
+ 	rda_musb_disconnect(musb);

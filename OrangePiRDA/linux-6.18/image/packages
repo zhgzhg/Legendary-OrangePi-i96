@@ -8,6 +8,9 @@ fdisk parted dosfstools
 # network
 network-manager wpasupplicant wireless-regdb iw wireless-tools rfkill
 net-tools iputils-ping openssh-server curl can-utils
+# USB WiFi adapters: their firmware, and what NetworkManager needs for a hotspot
+firmware-ath9k-htc firmware-carl9170 firmware-mediatek
+firmware-misc-nonfree firmware-realtek firmware-zd1211 dnsmasq-base nftables
 # Bluetooth, and sound on Bluetooth speakers
 bluez bluez-alsa-utils libasound2-plugin-bluez mpg123
 # hardware

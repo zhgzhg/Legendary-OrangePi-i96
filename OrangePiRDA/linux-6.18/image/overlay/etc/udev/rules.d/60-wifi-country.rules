@@ -1,0 +1,5 @@
+# The kernel starts before it can read the rules for WiFi in each country
+# (regulatory.db) from the card, and does not try again by itself. So load them
+# when a WiFi adapter appears, then set the country from /etc/wifi-country, for
+# example DE. Without that file, the rules that hold everywhere apply.
+ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="/bin/sh -c '/usr/sbin/iw reg reload; [ ! -s /etc/wifi-country ] || /usr/sbin/iw reg set $$(cat /etc/wifi-country)'"

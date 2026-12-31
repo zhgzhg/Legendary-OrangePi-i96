@@ -90,6 +90,8 @@ for g in sudo adm audio video plugdev netdev dialout gpio i2c spi; do
 done
 echo 'root:orangepi' | chpasswd
 echo 'orangepi:orangepi' | chpasswd
+# Only Debian's own kernels accept the signature of the other file
+update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
 systemctl enable grow-rootfs.service ssh-hostkeys.service swapfile.service i96-overlays.service
 SETUP
 chroot "$ROOT" /bin/bash /tmp/setup

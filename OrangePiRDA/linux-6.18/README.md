@@ -6,7 +6,8 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 |---|---|
 | SD card, including TRIM | Camera, NAND |
 | USB host at 12 Mbit/s (Ethernet, card reader, webcam and wireless mouse tested) | Audio on the 40-pin header (I2S) |
-| The board as a keyboard, mouse, network adapter or serial port of a PC | WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
+| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
+| The board as a keyboard, mouse, network adapter or serial port of a PC | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
 | WiFi as a client | Bluetooth headset microphones |
 | Bluetooth, for example speakers | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
@@ -22,7 +23,7 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, a fix for webcams, GPIO, SPI, I2C, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot
@@ -74,7 +75,43 @@ The driver's register values are RDA's, as published in [well0nez/RDA5991g_patch
 
 The board cannot be a WiFi access point (hotspot), with any kernel. The firmware in the ROM of its RDA5991G chip calls itself `Compiled for mode: BSS/IBSS STA`: it can join a network, but it has no code that lets another device join. The chip confirms all settings for an access point and then sends nothing.
 
-The WiFi driver therefore offers only the client mode, and `nmcli dev wifi hotspot` answers `Device 'wlan0' supports neither AP nor Ad-Hoc mode`. For a hotspot you need a USB WiFi adapter whose driver supports it. This kernel does not contain such drivers yet.
+The WiFi driver therefore offers only the client mode, and `nmcli dev wifi hotspot` answers `Device 'wlan0' supports neither AP nor Ad-Hoc mode`. For a hotspot you need a [USB WiFi adapter](#usb-wifi-adapters).
+
+### USB WiFi adapters
+
+A USB WiFi adapter can be a hotspot, and some also work at 5 GHz. The image contains the drivers and their firmware. These four adapters were tested:
+
+| Chip | Driver | Hotspot | Speed to a phone | Remarks |
+|---|---|---|---|---|
+| Atheros AR9271 (`0cf3:9271`) | `ath9k_htc` | yes | 0.6 MB/s | best choice for a hotspot |
+| Realtek RTL8812AU (`0bda:8812`) | `rtw88_8812au` | yes, also at 5 GHz | 0.8 MB/s | fastest, but [needs a lot of power](#known-problems-with-usb-wifi-adapters) |
+| Ralink RT3070 (`148f:3070`) | `rt2800usb` | yes | 0.55 MB/s | sends 4% of the packets again |
+| MediaTek MT7601U (`148f:7601`) | `mt7601u` | no, the driver is client only | | only the search for networks was tested |
+
+The USB port has 12 Mbit/s, so no adapter gets much faster than that. The kernel also contains the drivers for most other adapters that Linux 6.18 supports, from Atheros, MediaTek, Ralink, Realtek and ZyDAS. They were not tested.
+
+The name of the adapter begins with `wlx`. To start a hotspot with WPA2 at 2.4 GHz:
+
+    nmcli dev                                               # shows the name
+    sudo nmcli dev wifi hotspot ifname wlx001122334455 con-name hotspot ssid NAME password PASSWORD band bg channel 6
+    sudo nmcli con down hotspot                             # stop it
+    sudo nmcli con up hotspot                               # start it again
+
+Devices get an address from the board, and use its other network connection if there is one. The board itself is `10.42.0.1`.
+
+#### Known problems with USB WiFi adapters
+
+- **The adapter disappears during a transfer** (`VBUS_ERROR` in `dmesg`): it takes more power than the port has. This happened with the RTL8812AU at 2.4 GHz each time that it sent a lot, with the board supplied by a PC. It comes back by itself, but the hotspot does not. With a limit of 13 dBm for its transmit power it was stable, and still sent 0.75 MB/s to a phone. Only the drivers `rtw88_*` have this setting, and it lasts until the adapter is plugged in again:
+
+      phy=$(basename $(readlink /sys/class/net/wlx001122334455/phy80211))
+      sudo iw phy $phy set sar_specs 0 0:52 1:52 2:52 3:52  # 52 quarters of a dBm are 13 dBm
+
+- **A hotspot at 5 GHz does not start** (`Failed to start AP functionality`): without a country, the adapter may send there only after it has heard another network on that channel. Tell the board its country, for example `DE`, then plug the adapter in again:
+
+      echo DE | sudo tee /etc/wifi-country
+
+- **`nmcli` waits for up to half a minute, or reports `NetworkManager is not running`**: each time a connection starts, NetworkManager saves its state to the SD card and answers nobody until the card has written it. The tested card sometimes needs more than 10 seconds for this. Wait a moment, then repeat the command.
+- **A sleeping phone misses single packets** with the RTL8812AU: 6 to 8 of 60 pings, sent one at a time. While the phone was awake, 1 of 200 was lost. Programs that use TCP send lost packets again.
 
 ### USB
 
@@ -88,7 +125,12 @@ To try high speed until the next restart, as root:
 
 To keep it, add `rda.high_speed=1` to the kernel parameters in `boot.cmd`. **Do not write important data at high speed.**
 
-Webcams work with small pictures. The tested one offers 320x240 at 5 pictures per second and 160x120 at 20. High speed does not help it: it sends 1600 bytes at once, and the USB controller has room for 1024.
+A device that hangs can be started again without unplugging it. As root, switch the 5 V of the port off and on:
+
+    P=$(echo /sys/bus/usb/devices/usb1/1-0:1.0/*port1)
+    echo 1 > $P/disable; sleep 2; echo 0 > $P/disable
+
+Webcams work with small pictures. The tested one offers 320x240 at 5 pictures per second and 160x120 at 20. In a dark room it sends fewer, because it exposes each picture longer. High speed does not help it: it sends 1600 bytes at once, and the USB controller has room for 1024.
 
     v4l2-ctl --list-formats-ext                             # what the camera offers (package v4l-utils)
 

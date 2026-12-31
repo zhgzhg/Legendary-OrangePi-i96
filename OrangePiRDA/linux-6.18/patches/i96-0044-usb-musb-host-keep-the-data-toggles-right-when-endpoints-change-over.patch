@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 17:09:35 +0200
+Subject: [PATCH] usb: musb: host: keep the data toggles right when endpoints
+ change over
+
+The controller of the RDA8810PL can neither read nor write its data
+toggles, only clear them. The driver left them to the hardware, which is
+right as long as each hardware endpoint serves the same endpoint of the
+device. There are only four of them in each direction. When one changed
+over to another endpoint of the device, it went on with the toggle of the
+previous one. With a wrong toggle the receiver takes the next packet for
+a repeated one, acknowledges it and drops it.
+
+A network adapter with three endpoints never showed that. A MT7601U WiFi
+adapter has eight. It lost a command soon after its interface was up, and
+hung:
+
+  mt7601u 1-1:1.0: Error: mt7601u_mcu_wait_resp timed out
+  mt7601u 1-1:1.0: Error: send MCU cmd failed:-110
+
+Count the packets to know all toggles, and give each endpoint of the
+device the hardware endpoint that it had before, if it is free. If an OUT
+endpoint needs DATA1 and the hardware is at DATA0, send an empty DATA0
+packet first. The device ignores it as a repeated one, and its acknowledge
+moves the toggle of the controller on.
+---
+ drivers/usb/musb/musb_core.h |  10 ++
+ drivers/usb/musb/musb_host.c | 192 ++++++++++++++++++++++++++++++++++-
+ drivers/usb/musb/rda.c       |  16 +--
+ 3 files changed, 201 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/usb/musb/musb_core.h b/drivers/usb/musb/musb_core.h
+index 42ced13..972da9c 100644
+--- a/drivers/usb/musb/musb_core.h
++++ b/drivers/usb/musb/musb_core.h
+@@ -235,6 +235,12 @@ struct musb_hw_ep {
+ 	u8			rx_reinit;
+ 	u8			tx_reinit;
+ 
++	/* MUSB_HOST_HW_TOGGLE: index 0 is IN, 1 is OUT */
++	struct usb_host_endpoint *toggle_owner[2];	/* used it last */
++	u8			toggle[2];
++	u32			toggle_used[2];
++	bool			tx_toggle_fix;		/* empty packet sent */
++
+ 	/* peripheral side */
+ 	struct musb_ep		ep_in;			/* TX */
+ 	struct musb_ep		ep_out;			/* RX */
+@@ -347,6 +353,10 @@ struct musb {
+ 	unsigned		irq_wake:1;
+ 
+ 	struct musb_hw_ep	 endpoints[MUSB_C_NUM_EPS];
++
++	/* MUSB_HOST_HW_TOGGLE: next toggles of the device's endpoints */
++	u16			host_toggles[2];
++	u32			toggle_clock;
+ #define control_ep		endpoints
+ 
+ #define VBUSERR_RETRY_COUNT	3
+diff --git a/drivers/usb/musb/musb_host.c b/drivers/usb/musb/musb_host.c
+index d6134e0..291104b 100644
+--- a/drivers/usb/musb/musb_host.c
++++ b/drivers/usb/musb/musb_host.c
+@@ -81,6 +81,101 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
+ 			struct urb *urb, int is_out,
+ 			u8 *buf, u32 offset, u32 len);
+ 
++/*
++ * Controllers with MUSB_HOST_HW_TOGGLE can neither read nor write the data
++ * toggles, only clear them. A hardware endpoint does the right thing as long as
++ * it serves the same endpoint of the device. When it changes over to another
++ * one, its toggle is that of the previous one, and with a wrong toggle the
++ * receiver takes the next packet for a repeated one and drops it.
++ *
++ * So count the packets to know all toggles, and give each endpoint of the
++ * device the hardware endpoint that it had before, if possible.
++ *
++ * There is no multipoint controller with this quirk, so there is only one
++ * device, and the endpoint number is enough to tell its endpoints apart.
++ */
++#define MUSB_TOGGLE_UNKNOWN	2
++
++static void musb_hw_toggle_count(struct musb_hw_ep *ep, struct musb_qh *qh,
++				 int is_out)
++{
++	struct musb *musb = ep->musb;
++
++	if (!(musb->ops->quirks & MUSB_HOST_HW_TOGGLE) ||
++	    qh->type == USB_ENDPOINT_XFER_ISOC || !ep->epnum)
++		return;
++
++	ep->toggle[is_out] ^= 1;
++	if (ep->toggle[is_out])
++		musb->host_toggles[is_out] |= BIT(qh->epnum);
++	else
++		musb->host_toggles[is_out] &= ~BIT(qh->epnum);
++}
++
++/* Returns the CSR bits that prepare the toggle for the next packet */
++static u16 musb_hw_toggle_set(struct musb *musb, struct musb_qh *qh,
++			      int is_out, struct urb *urb)
++{
++	u16 clear = is_out ? MUSB_TXCSR_CLRDATATOG : MUSB_RXCSR_CLRDATATOG;
++	struct musb_hw_ep *ep = qh->hw_ep;
++	bool same = ep->toggle_owner[is_out] == qh->hep;
++	u8 toggle = ep->toggle[is_out];
++
++	if (is_out && ep->tx_toggle_fix) {
++		/* The empty packet did not get through */
++		ep->tx_toggle_fix = false;
++		same = false;
++	}
++
++	ep->toggle_owner[is_out] = qh->hep;
++	ep->toggle_used[is_out] = ++musb->toggle_clock;
++
++	if (qh->type == USB_ENDPOINT_XFER_ISOC) {
++		ep->toggle_owner[is_out] = NULL;
++		ep->toggle[is_out] = MUSB_TOGGLE_UNKNOWN;
++		return clear;
++	}
++
++	/*
++	 * The USB core clears its own copy when the device starts again with
++	 * DATA0, for example after a reset. It is set at all other times.
++	 */
++	if (!usb_gettoggle(urb->dev, qh->epnum, is_out)) {
++		usb_settoggle(urb->dev, qh->epnum, is_out, 1);
++		musb->host_toggles[is_out] &= ~BIT(qh->epnum);
++		ep->toggle[is_out] = 0;
++		return clear;
++	}
++
++	if (same)
++		return 0;
++
++	if (!(musb->host_toggles[is_out] & BIT(qh->epnum))) {
++		ep->toggle[is_out] = 0;
++		return clear;
++	}
++
++	if (toggle == 1)
++		return 0;
++
++	ep->toggle[is_out] = 0;
++	if (is_out) {
++		/*
++		 * Send an empty DATA0 packet first. The device expects DATA1,
++		 * so it acknowledges the packet and ignores it, and the
++		 * acknowledge moves our toggle on to DATA1.
++		 */
++		ep->tx_toggle_fix = true;
++	} else {
++		dev_warn_ratelimited(musb->controller,
++				     "no hardware endpoint with the toggle of ep%din, a packet may get lost\n",
++				     qh->epnum);
++		musb->host_toggles[is_out] &= ~BIT(qh->epnum);
++	}
++
++	return clear;
++}
++
+ /*
+  * Clear TX fifo. Needed to avoid BABBLE errors.
+  */
+@@ -764,7 +859,9 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
+ 			if (!(musb->ops->quirks & MUSB_HOST_HW_TOGGLE))
+ 				csr |= MUSB_TXCSR_MODE;
+ 
+-			if (!hw_ep->tx_double_buffered)
++			if (musb->ops->quirks & MUSB_HOST_HW_TOGGLE)
++				csr |= musb_hw_toggle_set(musb, qh, 1, urb);
++			else if (!hw_ep->tx_double_buffered)
+ 				csr |= musb->io.set_toggle(qh, is_out, urb);
+ 
+ 			musb_writew(epio, MUSB_TXCSR, csr);
+@@ -820,6 +917,11 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
+ 		else
+ 			load_count = min_t(u32, packet_sz, len);
+ 
++		if (epnum && hw_ep->tx_toggle_fix) {
++			load_count = 0;
++			dma_channel = NULL;
++		}
++
+ 		if (dma_channel && musb_tx_dma_program(dma_controller,
+ 					hw_ep, qh, urb, offset, len))
+ 			load_count = 0;
+@@ -858,7 +960,10 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
+ 
+ 		if (hw_ep->rx_reinit) {
+ 			musb_rx_reinit(musb, qh, epnum);
+-			csr |= musb->io.set_toggle(qh, is_out, urb);
++			if (musb->ops->quirks & MUSB_HOST_HW_TOGGLE)
++				csr |= musb_hw_toggle_set(musb, qh, 0, urb);
++			else
++				csr |= musb->io.set_toggle(qh, is_out, urb);
+ 
+ 			if (qh->type == USB_ENDPOINT_XFER_INT)
+ 				csr |= MUSB_RXCSR_DISNYET;
+@@ -1277,6 +1382,15 @@ void musb_host_tx(struct musb *musb, u8 epnum)
+ 		return;
+ 	}
+ 
++	if (!status)
++		musb_hw_toggle_count(hw_ep, qh, 1);
++	if (hw_ep->tx_toggle_fix && !status) {
++		hw_ep->tx_toggle_fix = false;
++		/* that was only the empty packet, now send the data */
++		musb_start_urb(musb, 0, qh);
++		return;
++	}
++
+ done:
+ 	if (status) {
+ 		if (dma_channel_status(dma) == MUSB_DMA_STATUS_BUSY) {
+@@ -1776,6 +1890,13 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 		 */
+ 		musb_dbg(musb, "BOGUS RX%d ready, csr %04x, count %d",
+ 			epnum, val, musb_readw(epio, MUSB_RXCOUNT));
++		if (musb->ops->quirks & MUSB_HOST_HW_TOGGLE) {
++			musb_h_flush_rxfifo(hw_ep, 0);
++			/* its last toggle is no longer known */
++			hw_ep->toggle_owner[0] = NULL;
++			hw_ep->toggle[0] = MUSB_TOGGLE_UNKNOWN;
++			return;
++		}
+ 		musb_h_flush_rxfifo(hw_ep, MUSB_RXCSR_CLRDATATOG);
+ 		return;
+ 	}
+@@ -1939,6 +2060,8 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 			goto finish;
+ 		}
+ 
++		musb_hw_toggle_count(hw_ep, qh, 0);
++
+ 		/* we are expecting IN packets */
+ 		if ((musb_dma_inventra(musb) || musb_dma_ux500(musb) ||
+ 		    musb_dma_cppi41(musb)) && dma) {
+@@ -2014,6 +2137,54 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 	}
+ }
+ 
++/* Finds an idle hardware endpoint, best the one that served @qh before */
++static int musb_hw_toggle_find_ep(struct musb *musb, struct musb_qh *qh,
++				  int is_in, struct urb *urb)
++{
++	int is_out = !is_in;
++	int best_end = -1, best_score = -1, best_diff = 0, epnum;
++	bool data1 = usb_gettoggle(urb->dev, qh->epnum, is_out) &&
++		     (musb->host_toggles[is_out] & BIT(qh->epnum));
++	u32 best_age = 0;
++
++	for (epnum = 1; epnum < musb->nr_endpoints; epnum++) {
++		struct musb_hw_ep *ep = musb->endpoints + epnum;
++		int score, diff;
++		u32 age = musb->toggle_clock - ep->toggle_used[is_out];
++
++		if (musb_ep_get_qh(ep, is_in) || ep == musb->bulk_ep)
++			continue;
++
++		diff = is_in ? ep->max_packet_sz_rx : ep->max_packet_sz_tx;
++		diff -= qh->maxpacket * qh->hb_mult;
++		if (diff < 0)
++			continue;
++
++		if (ep->toggle_owner[is_out] == qh->hep)
++			return epnum;
++
++		if (!ep->toggle_used[is_out])
++			score = 2;		/* nobody will miss it */
++		else if (!data1 || ep->toggle[is_out] == 1)
++			score = 1;
++		else
++			score = 0;
++
++		if (score < best_score)
++			continue;
++		if (score == best_score && best_end > 0 &&
++		    (diff > best_diff || (diff == best_diff && age <= best_age)))
++			continue;
++
++		best_end = epnum;
++		best_score = score;
++		best_diff = diff;
++		best_age = age;
++	}
++
++	return best_end;
++}
++
+ /* schedule nodes correspond to peripheral endpoints, like an OHCI QH.
+  * the software schedule associates multiple such nodes with a given
+  * host side hardware endpoint + direction; scheduling may activate
+@@ -2052,6 +2223,11 @@ static int musb_schedule(
+ 	best_diff = 4096;
+ 	best_end = -1;
+ 
++	if (musb->ops->quirks & MUSB_HOST_HW_TOGGLE) {
++		best_end = musb_hw_toggle_find_ep(musb, qh, is_in, urb);
++		goto found;
++	}
++
+ 	for (epnum = 1, hw_ep = musb->endpoints + 1;
+ 			epnum < musb->nr_endpoints;
+ 			epnum++, hw_ep++) {
+@@ -2095,6 +2271,7 @@ static int musb_schedule(
+ 			best_end = epnum;
+ 		}
+ 	}
++found:
+ 	/* use bulk reserved ep1 if no other ep is free */
+ 	if (best_end < 0 && qh->type == USB_ENDPOINT_XFER_BULK) {
+ 		hw_ep = musb->bulk_ep;
+@@ -2348,6 +2525,17 @@ static int musb_cleanup_urb(struct urb *urb, struct musb_qh *qh)
+ 
+ 	musb_ep_select(regs, hw_end);
+ 
++	/* A packet that has just been transferred moved the toggle on */
++	if (hw_end && is_in) {
++		if (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY)
++			musb_hw_toggle_count(ep, qh, 0);
++	} else if (hw_end) {
++		if (!(musb_readw(epio, MUSB_TXCSR) &
++		      (MUSB_TXCSR_TXPKTRDY | MUSB_TXCSR_FIFONOTEMPTY |
++		       MUSB_TXCSR_H_ERROR | MUSB_TXCSR_H_RXSTALL)))
++			musb_hw_toggle_count(ep, qh, 1);
++	}
++
+ 	if (is_dma_capable()) {
+ 		dma = is_in ? ep->rx_channel : ep->tx_channel;
+ 		if (dma) {
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+index c63eec3..0bfa793 100644
+--- a/drivers/usb/musb/rda.c
++++ b/drivers/usb/musb/rda.c
+@@ -320,25 +320,12 @@ static void rda_musb_enable(struct musb *musb)
+ 	rda_musb_set_vbus(musb, 1);
+ }
+ 
+-/*
+- * The hardware tracks the data toggles across transfers. Reset an endpoint's
+- * toggle when the USB core did, then mark it as set to leave it alone.
+- */
++/* The USB core driver tracks the toggles, see MUSB_HOST_HW_TOGGLE */
+ static u16 rda_musb_get_toggle(struct musb_qh *qh, int is_out)
+ {
+ 	return 1;
+ }
+ 
+-static u16 rda_musb_set_toggle(struct musb_qh *qh, int is_out, struct urb *urb)
+-{
+-	if (usb_gettoggle(urb->dev, qh->epnum, is_out))
+-		return 0;
+-
+-	usb_settoggle(urb->dev, qh->epnum, is_out, 1);
+-
+-	return is_out ? MUSB_TXCSR_CLRDATATOG : MUSB_RXCSR_CLRDATATOG;
+-}
+-
+ /*
+  * A DIP switch on the Orange Pi i96 connects the controller either to the
+  * USB-A port or to the micro USB connector. It cannot be read, but it moves
+@@ -441,7 +428,6 @@ static const struct musb_platform_ops rda_musb_ops = {
+ 	.vbus_status	= rda_musb_vbus_status,
+ 	.set_vbus	= rda_musb_set_vbus,
+ 	.get_toggle	= rda_musb_get_toggle,
+-	.set_toggle	= rda_musb_set_toggle,
+ };
+ 
+ static int rda_musb_probe(struct platform_device *pdev)

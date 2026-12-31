@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 17:09:35 +0200
+Subject: [PATCH] usb: musb: rda: let the hub driver switch the port off and on
+
+Writing 1 to the "disable" file of the port switched VBUS off, but the
+driver took the missing VBUS for an error and switched the port on again
+a second later. A following 0 then restarted the controller under the
+device that was already in use, and all its transfers failed with -ENODEV.
+
+End the session with VBUS, report the device as gone, and wait for VBUS
+before the next session starts. Leave the controller alone when the port
+is on already.
+
+Now a USB device that hangs can be restarted without unplugging it.
+---
+ drivers/usb/musb/musb_virthub.c |  3 ++
+ drivers/usb/musb/rda.c          | 56 ++++++++++++++++++++++++++-------
+ 2 files changed, 48 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/usb/musb/musb_virthub.c b/drivers/usb/musb/musb_virthub.c
+index ce6f25a..0b533d5 100644
+--- a/drivers/usb/musb/musb_virthub.c
++++ b/drivers/usb/musb/musb_virthub.c
+@@ -369,6 +369,9 @@ int musb_hub_control(
+ 			 * initialization logic, e.g. for OTG, or change any
+ 			 * logic relating to VBUS power-up.
+ 			 */
++			if ((musb->port1_status & USB_PORT_STAT_POWER) &&
++			    (musb->port1_status & USB_PORT_STAT_CONNECTION))
++				break;	/* a restart would cut the device off */
+ 			if (!hcd->self.is_b_host && musb_has_gadget(musb))
+ 				start_musb = true;
+ 			break;
+diff --git a/drivers/usb/musb/rda.c b/drivers/usb/musb/rda.c
+index 0bfa793..0e062d7 100644
+--- a/drivers/usb/musb/rda.c
++++ b/drivers/usb/musb/rda.c
+@@ -33,6 +33,7 @@
+ /* A device that is already plugged in delays VBUS by about 200 ms */
+ #define RDA_VBUS_VALID_US	1000000
+ #define RDA_VBUS_OFF_MS		1000
++#define RDA_VBUS_ON_MS		10
+ /* Give up after so many errors with less than RDA_VBUS_STABLE_S in between */
+ #define RDA_VBUS_MAX_RETRIES	5
+ #define RDA_VBUS_STABLE_S	10
+@@ -62,6 +63,7 @@ struct rda_glue {
+ 	unsigned long last_vbus_error;
+ 	unsigned int vbus_retries;
+ 	bool vbus_recovering;	/* protected by musb->lock */
++	bool vbus_off;		/* the hub driver wants it, likewise */
+ 	bool reported;
+ };
+ 
+@@ -128,6 +130,12 @@ static void rda_musb_vbus_work(struct work_struct *work)
+ 	unsigned long flags;
+ 	u8 devctl;
+ 
++	/* musb_start() has already started one, which is too early */
++	spin_lock_irqsave(&musb->lock, flags);
++	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++	musb_writeb(musb->mregs, MUSB_DEVCTL, devctl & ~MUSB_DEVCTL_SESSION);
++	spin_unlock_irqrestore(&musb->lock, flags);
++
+ 	gpiod_set_value_cansleep(glue->vbus, 1);
+ 	rda_musb_wait_vbus(musb);
+ 
+@@ -169,6 +177,19 @@ static void rda_musb_power_cycle(struct musb *musb)
+ 			      msecs_to_jiffies(RDA_VBUS_OFF_MS));
+ }
+ 
++/* Without VBUS, the controller does not always report that a device is gone */
++static void rda_musb_disconnect(struct musb *musb)
++{
++	if (musb_get_state(musb) != OTG_STATE_A_HOST &&
++	    musb_get_state(musb) != OTG_STATE_A_SUSPEND)
++		return;
++
++	musb->int_usb = MUSB_INTR_DISCONNECT;
++	musb->int_tx = 0;
++	musb->int_rx = 0;
++	musb_interrupt(musb);
++}
++
+ /*
+  * VBUS can dip for a moment when a device charges its capacitors. The core
+  * ignores the first errors, but after a dip of up to 1 ms this controller
+@@ -186,22 +207,15 @@ static void rda_musb_role_work(struct work_struct *work)
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 
+ 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
+-	if (glue->vbus_recovering || !(devctl & MUSB_DEVCTL_BDEVICE))
++	if (glue->vbus_recovering || glue->vbus_off ||
++	    !(devctl & MUSB_DEVCTL_BDEVICE))
+ 		goto out;
+ 
+ 	dev_warn(musb->controller,
+ 		 "host role lost after a VBUS error (devctl %02x), restarting the port\n",
+ 		 devctl);
+ 
+-	/* The controller did not report that the device is gone */
+-	if (musb_get_state(musb) == OTG_STATE_A_HOST ||
+-	    musb_get_state(musb) == OTG_STATE_A_SUSPEND) {
+-		musb->int_usb = MUSB_INTR_DISCONNECT;
+-		musb->int_tx = 0;
+-		musb->int_rx = 0;
+-		musb_interrupt(musb);
+-	}
+-
++	rda_musb_disconnect(musb);
+ 	rda_musb_power_cycle(musb);
+ out:
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+@@ -211,15 +225,35 @@ static void rda_musb_role_work(struct work_struct *work)
+ static void rda_musb_set_vbus(struct musb *musb, int is_on)
+ {
+ 	struct rda_glue *glue = musb_to_glue(musb);
++	u8 devctl;
+ 
+ 	if (glue->vbus_recovering || musb->port_mode != MUSB_HOST)
+ 		return;
+ 
++	if (is_on && glue->vbus_off) {
++		/* Too early for a session, VBUS needs some time to rise */
++		glue->vbus_off = false;
++		glue->vbus_recovering = true;
++		schedule_delayed_work(&glue->vbus_work,
++				      msecs_to_jiffies(RDA_VBUS_ON_MS));
++		return;
++	}
++
+ 	gpiod_set_value(glue->vbus, is_on);
++	if (is_on)
++		return;
+ 
+ 	/* After a VBUS error, power-cycle the port instead of leaving it off */
+-	if (!is_on && (musb->port1_status & USB_PORT_STAT_OVERCURRENT))
++	if (musb->port1_status & USB_PORT_STAT_OVERCURRENT) {
+ 		rda_musb_power_cycle(musb);
++		return;
++	}
++
++	/* Without a session, the missing VBUS is not an error */
++	glue->vbus_off = true;
++	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++	musb_writeb(musb->mregs, MUSB_DEVCTL, devctl & ~MUSB_DEVCTL_SESSION);
++	rda_musb_disconnect(musb);
+ }
+ 
+ static int rda_musb_vbus_status(struct musb *musb)

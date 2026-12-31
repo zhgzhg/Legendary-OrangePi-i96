@@ -51,6 +51,37 @@ The chip has no access point mode. This is how that was found:
 
 As a check of the method, the same PC did find an ad hoc network that the chip sent during these tests. The chip stopped answering soon after, so the driver does not offer that mode either.
 
+### USB WiFi adapters
+
+Each adapter was a hotspot at channel 6, the RTL8812AU also at channel 36. A phone next to the board downloaded a file of 20 MB of random data from `python3 -m http.server`. The counters come from `nstat` and `iw dev NAME station dump`. Use a new file name for each download, or the phone takes the file from its cache.
+
+| | MT7601U | RT3070 | AR9271 | RTL8812AU |
+|---|---|---|---|---|
+| Networks found | 27 to 39 | not counted | not counted | 31 |
+| Download at 2.4 GHz | no hotspot | 545 to 560 kB/s | 615 kB/s | 751 kB/s, limited to 13 dBm |
+| Download at 5 GHz | | | | 809 kB/s |
+| TCP packets sent again | | 557 to 595 of 13,800 | 2 of 13,822 | 0 of 13,822 at 5 GHz, 26 of 13,834 at 2.4 GHz |
+
+A download says nothing about a phone that sleeps. For that, its screen was switched off, and `ping -c 60 -i 0.7` sent single packets. This found the missing beacons of the RTL8812AU:
+
+| RTL8812AU | Answers | Half of them within | 90% within | Beacon errors |
+|---|---|---|---|---|
+| Before the fix | 36 of 60 | 83 ms | 691 ms | 68 |
+| After it | 52 and 54 of 60 | 111 and 93 ms | 234 and 146 ms | 0 |
+
+A PC still found the network without beacons, because the adapter answers active searches. So a network in the list does not prove that it sends beacons. The proof was the adapter's memory: the chip writes a number for each beacon into the header stored with it, and that number now grows by 10 per second.
+
+With the final kernel, a phone that was awake answered 39 of 40 pings. To test the shared connection without a second adapter, two network namespaces on the board took the places of the phone and of a server: the answer came back, and the server saw only the board's address.
+
+The same adapter took more power than the port could give. `ping -f -s 1400 -l 8` for 8 to 12 seconds, at 2.4 GHz, with the board supplied by a PC:
+
+| Limit of the transmit power | `VBUS_ERROR` | Sent |
+|---|---|---|
+| none | 2 of 2 times | |
+| 16 dBm | 1 of 1 | |
+| 13 dBm | 0 of 1, and none in a download of 20 MB | 423 kB/s, and as much received |
+| 10 dBm | 0 of 1 | 418 kB/s, and as much received |
+
 ## Bluetooth
 
 While music plays, `radio_watch.py` also shows how evenly Bluetooth sends. The chip reports each packet that the other device has received, so a pause in these reports is a pause on the air. Music in the usual quality (SBC, 44.1 kHz) is a steady 165 packets per second. A speaker's own buffer hides short pauses.
@@ -107,7 +138,9 @@ All of that is about the USB-A port. With the board as a USB device of a PC, on 
 
 Test the serial port with more than 100 kB at once. Before the fix in `musb`, smaller amounts arrived complete, but of 300 kB between 6 and 128 packets of 64 bytes were missing.
 
-The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete.
+The webcam was tested with `v4l2-ctl --stream-mmap --verbose` from the package `v4l-utils`, which marks damaged pictures. The driver's own counters are in `/sys/kernel/debug/usb/uvcvideo/*/stats`. At full speed, all 1350 pictures of the last test were complete. In a dark room the same camera sent 1.6 to 3.8 pictures per second instead of 6 and 15, all complete. In 2 of about 80 tests the kernel logged `broken !rx_reinit` from the USB driver, probably for a packet that was still on its way when the video stopped. No picture was damaged.
+
+After the error `Babble` the port stayed dead. It appeared 3 times within two minutes after a SR9700 had been plugged in, and never in the 58 starts of the port and resets after that. Its cause is unknown. Switching the 5 V off for 0.1 to 9 ms gave a `VBUS_ERROR` each time, never a `Babble`, and the driver restarted the port. After six such errors in a short time it leaves the port off.
 
 ## Swap
 
@@ -147,7 +180,7 @@ Programs that install packages, and also Docker, write a little and then wait fo
       64 KB     57.2     57.4    161.2      0.91
      512 KB     97.9     98.9    162.9      4.65
 
-Nearly every write takes 50 or 100 ms longer than its data needs. The pause comes from the card: it accepts the first 512 bytes at once and then reports that it is busy. The pause was the same at a bus clock of 25, 12.5 and 6.25 MHz, and also after `fstrim`. Sometimes this card stood still for seconds. No other card was measured, so compare yours before you blame the board.
+Nearly every write takes 50 or 100 ms longer than its data needs. The pause comes from the card: it accepts the first 512 bytes at once and then reports that it is busy. The pause was the same at a bus clock of 25, 12.5 and 6.25 MHz, and also after `fstrim`. Sometimes this card stood still for seconds: once it was busy for 5.8 seconds to write 304 kB, and once NetworkManager waited 10.8 seconds for one `fsync`, during which `nmcli` got no answer. No other card was measured, so compare yours before you blame the board.
 
 ## What led to wrong results
 
