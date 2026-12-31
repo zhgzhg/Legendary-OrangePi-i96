@@ -11,7 +11,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | WiFi as a client | |
 | Bluetooth, for example speakers | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
-| SPI and I2C on the 40-pin header (I2C only tested without a device) | |
+| SPI and I2C on the 40-pin header | |
 | [Sound over I2S](#sound-over-i2s) on the 40-pin header (playing only tested without a device) | |
 | LEDs, CPU frequency scaling | |
 | CAN modules with an MCP2515 (driver only tested without a module) | |
@@ -232,6 +232,8 @@ Users in the group `gpio` can use `gpiod`, OPi.GPIO and these files without `sud
 
 `/dev/i2c-0` is the WiFi chip, leave it alone. Users in the group `i2c` can use the ports. `i2cdetect -y 1` lists the devices.
 
+The signals are 2.8 V, so connect the supply of a device to pin 35 and not to the 5 V of pin 37: many modules pull SCL and SDA up to their supply. Both ports were tested with an SSD1306 display (128x64), which is bright enough at 2.8 V and shows 6 to 7 full pictures per second at 100 kHz.
+
 ### SPI
 
 The SPI port of the 40-pin header is `/dev/spidev0.0`. Users in the group `spi` can use it. All four modes work, from 98 kHz to 50 MHz, with 8 bits per word.
@@ -282,7 +284,7 @@ If only one of the two is connected, delete the `dai-link` of the other one in t
 - Use `-c 1` for one microphone. The other channel contains noise, because nothing drives the wire during that time.
 - The first half second of a microphone is often useless, until it has settled.
 
-Tested with a microphone with an MSM261S4030H0. No DAC was available: what the board sends was checked [at the pins](tools/MEASURING.md#i2s).
+Tested with a microphone with an MSM261S4030H0: its recordings sound clear but are quiet (peaks at about -33 dB), so make them louder afterwards. No DAC was available: what the board sends was checked [at the pins](tools/MEASURING.md#i2s).
 
 ### CAN
 

@@ -86,7 +86,7 @@ rebuild the cache we just cleared.
 ## 40-Pin Header
 
 This is the header seen from above, with the micro USB port at the top.
-The even pins are next to the edge of the board:
+The **even pins are next to the edge** of the board:
 
 ```text
                           micro USB end
@@ -99,16 +99,16 @@ The even pins are next to the edge of the board:
    28    41  UART2 RTS     [1]   9 | 10        SPI DI (in)   4   14
    20    14  UART1 TX      [3]  11 | 12             SPI CS   6   15
    21   102  UART1 RX      [3]  13 | 14       SPI DO (out)   3   13
-   10     0  I2C2 SCL           15 | 16           I2S LRCK   0   17
+   10     0  I2C2 SCL           15 | 16           I2S LRCK  10   17
    11     1  I2C2 SDA           17 | 18            I2S BCK   9   16
-   24    38  I2C3 SCL           19 | 20             I2S DO   3   19
-   25    39  I2C3 SDA           21 | 22             I2S DI   1   18
-    0    15  GPIO          [4]  23 | 24  [5]          GPIO   0    1
-    2    56  GPIO               25 | 26  [6]          GPIO   6    3
-   23    67  GPIO          [6]  27 | 28  [5]          GPIO   2   22
-    4    30  GPIO          [5]  29 | 30  [5]          GPIO   9    5
-    6    28  GPIO          [5]  31 | 32  [5]          GPIO   7    7
-    8    26  GPIO          [5]  33 | 34  [5]          GPIO   5    9
+   24    38  I2C3 SCL           19 | 20             I2S DO  13   19
+   25    39  I2C3 SDA           21 | 22             I2S DI  11   18
+    0    15  GPIO          [4]  23 | 24  [5]          GPIO  20    1
+    2    56  GPIO               25 | 26  [6]          GPIO  66    3
+   23    67  GPIO          [6]  27 | 28  [5]          GPIO  22   22
+    4    30  GPIO          [5]  29 | 30  [5]          GPIO  29    5
+    6    28  GPIO          [5]  31 | 32  [5]          GPIO  27    7
+    8    26  GPIO          [5]  33 | 34  [5]          GPIO  25    9
              2.8 V         [7]  35 | 36      not connected
              5 V           [8]  37 | 38      not connected
              GND                39 | 40                GND

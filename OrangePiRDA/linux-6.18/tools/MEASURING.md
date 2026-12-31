@@ -178,6 +178,22 @@ There is no documentation of the audio interface (AIF), and the vendor's drivers
 
 The reset bits of the audio interface and of its DMA controller must stay alone: a driver that used them stopped the whole board.
 
+## I2C
+
+An SSD1306 display (128x64) was the first real device on the 40-pin header. On both ports, 100 pictures were sent without an error, 6.7 per second at 100 kHz, and its status was read back right 50 of 50 times. The display ran on the 2.8 V of pin 35 and was bright enough.
+
+`i2cdetect` did not find it at first, because it searches with messages without data, which the driver refused. A program that used the registers of the controller through `/dev/mem` showed what the hardware does:
+
+| Message without data | Result |
+|---|---|
+| Write to the display | ACK bit there at the first look, 4000 of 4000 |
+| Write to an address without a device | no ACK, 4000 of 4000, and it never came later |
+| Read from the display | the bus hangs: the display sends its data right away, so there can be no STOP |
+
+So the driver now sends empty writes, still refuses empty reads, and does not wait for a late ACK any more. A search takes 0.05 seconds instead of 11.
+
+A wire on the wrong pin was found without touching the board: software I2C on every pair of free pins, which only ever pulls the pins low, showed on which two pins the display was.
+
 ## Swap
 
 A small C program filled its memory with pages copied from other running programs, so that they compressed like real ones. Then it read and changed one page after the other, 95 % of them in a "hot" part. It counted how many pages it got through in a second, and `/proc/vmstat` and `/sys/block/mmcblk0/stat` told what went to the card.

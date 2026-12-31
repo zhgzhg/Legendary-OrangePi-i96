@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 23:06:12 +0200
+Subject: [PATCH] i2c: rda: support empty writes, and report a missing device
+ at once
+
+The driver refused messages without data, which i2cdetect uses to search
+the bus. So it found nothing, although the devices worked. Send only the
+address for them. An empty read stays impossible: the device drives SDA
+after its address, so there is no way to send a STOP.
+
+After an address without an answer, the driver waited for 100 ms, and a
+search took 11 seconds. The ACK bit is valid as soon as the byte has been
+sent: an SSD1306 had set it at the first look in 4000 of 4000 messages, and
+in 4000 to an address without a device it never came.
+---
+ drivers/i2c/busses/i2c-rda.c | 26 +++++++++++++++-----------
+ 1 file changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-rda.c b/drivers/i2c/busses/i2c-rda.c
+index 1bd186c..ccbbd08 100644
+--- a/drivers/i2c/busses/i2c-rda.c
++++ b/drivers/i2c/busses/i2c-rda.c
+@@ -86,7 +86,7 @@ static int rda_i2c_stop(struct rda_i2c_dev *i2c)
+ static int rda_i2c_send_byte(struct rda_i2c_dev *i2c, u8 data, bool start,
+ 			     bool stop)
+ {
+-	u32 cmd = CMD_WR, status;
++	u32 cmd = CMD_WR;
+ 	int ret;
+ 
+ 	if (start)
+@@ -104,14 +104,10 @@ static int rda_i2c_send_byte(struct rda_i2c_dev *i2c, u8 data, bool start,
+ 	}
+ 	writel(IRQ_CLR_BIT, i2c->base + REG_IRQ_CLR);
+ 
+-	/* Wait for the slave ACK (RXACK clears). */
+-	ret = readl_poll_timeout(i2c->base + REG_STATUS, status,
+-				 !(status & STATUS_RXACK), 40,
+-				 RDA_I2C_TIMEOUT_US);
+-	if (ret) {
+-		rda_i2c_stop(i2c);
+-		return -ENXIO;	/* NAK */
+-	}
++	/* The ACK bit is a part of the transfer, so it does not change now */
++	if (readl(i2c->base + REG_STATUS) & STATUS_RXACK)
++		return -ENXIO;	/* NAK, the caller sends the STOP */
++
+ 	return 0;
+ }
+ 
+@@ -141,8 +137,10 @@ static int rda_i2c_xfer_msg(struct rda_i2c_dev *i2c, struct i2c_msg *msg,
+ {
+ 	int i, ret;
+ 
+-	if (msg->len < 1)
+-		return -EINVAL;
++	/* Only the address, to ask if anybody is there. Reads: see the quirks */
++	if (!msg->len)
++		return rda_i2c_send_byte(i2c, (msg->addr << 1) & 0xfe, true,
++					 stop);
+ 
+ 	if (msg->flags & I2C_M_RD) {
+ 		ret = rda_i2c_send_byte(i2c, (msg->addr << 1) | 0x01, true,
+@@ -196,6 +194,11 @@ static const struct i2c_algorithm rda_i2c_algo = {
+ 	.functionality	= rda_i2c_func,
+ };
+ 
++/* A device sends its data right after its address, so there can be no STOP */
++static const struct i2c_adapter_quirks rda_i2c_quirks = {
++	.flags = I2C_AQ_NO_ZERO_LEN_READ,
++};
++
+ static void rda_i2c_hw_init(struct rda_i2c_dev *i2c)
+ {
+ 	unsigned long mclk = clk_get_rate(i2c->clk);
+@@ -242,6 +245,7 @@ static int rda_i2c_probe(struct platform_device *pdev)
+ 
+ 	i2c->adapter.owner = THIS_MODULE;
+ 	i2c->adapter.algo = &rda_i2c_algo;
++	i2c->adapter.quirks = &rda_i2c_quirks;
+ 	i2c->adapter.retries = 3;
+ 	i2c->adapter.timeout = msecs_to_jiffies(100);
+ 	i2c->adapter.dev.parent = dev;
