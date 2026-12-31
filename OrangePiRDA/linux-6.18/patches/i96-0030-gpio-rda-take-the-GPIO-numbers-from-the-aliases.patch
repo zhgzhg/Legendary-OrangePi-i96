@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 10:27:33 +0200
+Subject: [PATCH] gpio: rda: take the GPIO numbers from the aliases
+
+The numbers in /sys/class/gpio depended on the order in which the banks
+were found. Programs for this chip use the fixed numbers of the vendor's
+kernel: 32 per bank, in the order A, B, D, C, GPO.
+---
+ drivers/gpio/gpio-rda-gpo.c | 7 +++++--
+ drivers/gpio/gpio-rda.c     | 7 +++++--
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpio/gpio-rda-gpo.c b/drivers/gpio/gpio-rda-gpo.c
+index 5b08075..b46fc2f 100644
+--- a/drivers/gpio/gpio-rda-gpo.c
++++ b/drivers/gpio/gpio-rda-gpo.c
+@@ -11,6 +11,7 @@
+ #include <linux/gpio/generic.h>
+ #include <linux/io.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ 
+ #define RDA_GPO_SET	0x0
+@@ -23,7 +24,7 @@ static int rda_gpo_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct gpio_generic_chip *chip;
+ 	void __iomem *base;
+-	int ret;
++	int ret, id;
+ 
+ 	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
+ 	if (!chip)
+@@ -45,7 +46,9 @@ static int rda_gpo_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	chip->gc.base = -1;
++	/* Same numbering as the banks of 32 GPIOs, see gpio-rda.c */
++	id = of_alias_get_id(dev->of_node, "gpio");
++	chip->gc.base = id < 0 ? -1 : id * 32;
+ 	chip->gc.ngpio = RDA_GPO_NR;
+ 	chip->gc.owner = THIS_MODULE;
+ 
+diff --git a/drivers/gpio/gpio-rda.c b/drivers/gpio/gpio-rda.c
+index cd9a3d8..99ab381 100644
+--- a/drivers/gpio/gpio-rda.c
++++ b/drivers/gpio/gpio-rda.c
+@@ -12,6 +12,7 @@
+ #include <linux/gpio/generic.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/spinlock.h>
+ 
+@@ -226,7 +227,7 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 	struct gpio_irq_chip *girq;
+ 	struct rda_gpio *rda_gpio;
+ 	u32 ngpios;
+-	int ret;
++	int ret, id;
+ 
+ 	rda_gpio = devm_kzalloc(dev, sizeof(*rda_gpio), GFP_KERNEL);
+ 	if (!rda_gpio)
+@@ -270,7 +271,9 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 
+ 	rda_gpio->chip.gc.label = dev_name(dev);
+ 	rda_gpio->chip.gc.ngpio = ngpios;
+-	rda_gpio->chip.gc.base = -1;
++	/* An alias keeps the numbers in /sys/class/gpio at fixed values */
++	id = of_alias_get_id(dev->of_node, "gpio");
++	rda_gpio->chip.gc.base = id < 0 ? -1 : id * RDA_GPIO_BANK_NR;
+ 
+ 	if (rda_gpio->irq >= 0) {
+ 		girq = &rda_gpio->chip.gc.irq;

@@ -8,9 +8,9 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | USB host at 12 Mbit/s (Ethernet, card reader and webcam tested) | Audio on the 40-pin header (I2S) |
 | WiFi as a client | WiFi as an access point (not tested) |
 | Bluetooth, for example speakers | Bluetooth headset microphones |
-| GPIO, LEDs, I2C driver (I2C not tested) | Camera, NAND |
-| SPI on the 40-pin header | WiringPi, OPi.GPIO, opio (use `gpiod`) |
-| CPU frequency scaling | |
+| GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | Camera, NAND |
+| SPI and I2C on the 40-pin header (I2C only tested without a device) | |
+| LEDs, CPU frequency scaling | |
 | Serial console, restart | |
 
 The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, and about 1.4 MB/s from WiFi.
@@ -19,7 +19,7 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, a fix for webcams, SPI, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, a fix for webcams, GPIO, SPI, I2C, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot
@@ -97,6 +97,49 @@ The board's clock and its radio depend on a 26 MHz crystal, which ran 53 ppm slo
 
     echo 120 | sudo tee /sys/devices/platform/modem@10000000/11a0c000.crystal/trim
 
+### The 40-pin header
+
+The main README has [a diagram of the header](../../README.md#40-pin-header) with all pin numbers and what to take care of. The signals are 2.8 V. SPI, both I2C ports, the serial console and the serial port of the Bluetooth chip are switched on. The other pins, 3, 9, 16, 18, 20 and 22 to 34, are free for GPIO and start as inputs.
+
+### GPIO
+
+[WiringOP-i96](https://github.com/zhgzhg/WiringOP-i96), the WiringPi for this board, is installed. This table shows all pins with their numbers:
+
+    gpio readall
+
+`gpio -1` takes the pin numbers of the header, `gpio -g` the GPIO numbers, and `gpio` alone those of WiringPi:
+
+    gpio -1 mode 25 out
+    gpio -1 write 25 1
+
+With `gpiod`, the pins are called `PIN_3` to `PIN_34`:
+
+    gpioget PIN_26
+    gpioset PIN_25=1                                        # until Ctrl+C
+    gpiomon PIN_26 PIN_27
+
+The files in `/sys/class/gpio` have the same numbers as with the 3.10 kernel, so scripts and programs such as `opio` work as before. The Python library [OPi.GPIO](https://github.com/Farnsworth9qc/OPi.GPIO) is installed. It takes the pin numbers of the header:
+
+    from OPi import GPIO
+    import orangepi.i96
+    GPIO.setmode(orangepi.i96.BOARD)
+    GPIO.setup(25, GPIO.OUT)
+    GPIO.output(25, 1)
+
+Users in the group `gpio` can use `gpiod`, OPi.GPIO and these files without `sudo`.
+
+- Only pins 26 and 27 have interrupts. WiringPi reads the others every millisecond instead.
+- Linux does not hand out pins that SPI, I2C or a serial port uses. WiringPi takes such a pin anyway when a program calls `pinMode()`, and the device then does not work until the next start.
+
+### I2C
+
+| Device | SCL | SDA |
+|---|---|---|
+| `/dev/i2c-1` | pin 15 | pin 17 |
+| `/dev/i2c-2` | pin 19 | pin 21 |
+
+`/dev/i2c-0` is the WiFi chip, leave it alone. Users in the group `i2c` can use the ports. `i2cdetect -y 1` lists the devices.
+
 ### SPI
 
 The SPI port of the 40-pin header is `/dev/spidev0.0`. Users in the group `spi` can use it. All four modes work, from 98 kHz to 50 MHz, with 8 bits per word.
@@ -105,19 +148,6 @@ The SPI port of the 40-pin header is `/dev/spidev0.0`. Users in the group `spi` 
 |---|---|---|---|---|
 | 96Boards name | SPI0_SCLK | SPI0_DIN (MISO) | SPI0_CS | SPI0_DOUT (MOSI) |
 | GPIO | A2 | A4 | A6 | A3 |
-
-Pins 1 and 2 are at the end next to the micro USB port. The even pins are in the row along the edge of the board:
-
-      board edge
-     2  4  6  8 10 12 14 ... 36 38 40
-     1  3  5  7  9 11 13 ... 35 37 39
-    micro USB end           USB-A end
-
-**Do not use the pinout picture on orangepi.org's i96 page** (`Rectangle 741.png`). It shows the header of an Orange Pi with an Allwinner H3 chip: 3.3 V on pin 1, 5 V on pins 2 and 4, ground on pin 14. On the i96, pins 1 and 2 are ground, pin 4 is the power button, pin 14 is a signal, and the 5 V are on pin 37.
-
-Pins 8, 10, 12 and 14 cannot be used as GPIO at the same time. For that, set `status = "disabled"` for `&spi2` in the device tree and build the kernel again.
-
-**The signals of the 40-pin header are 2.8 V, not 1.8 V as in the 96Boards standard.** Pin 35, the "+1.8V" pin of the standard, is connected to the same supply and measured 2.89 V. Use a level shifter for 1.8 V, 3.3 V and 5 V devices unless their datasheet allows 2.8 V signals and they never send more than 2.8 V to the board.
 
 ### The 3.10 kernel
 

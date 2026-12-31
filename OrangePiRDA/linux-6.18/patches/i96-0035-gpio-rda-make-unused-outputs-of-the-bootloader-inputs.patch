@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 11:38:35 +0200
+Subject: [PATCH] gpio: rda: make unused outputs of the bootloader inputs
+
+A bootloader may leave lines as outputs that lead to a connector of the
+board. They would work against whatever is connected there. The property
+rda,start-as-input is a bit mask of the lines that the driver makes inputs
+at the start.
+---
+ drivers/gpio/gpio-rda.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpio/gpio-rda.c b/drivers/gpio/gpio-rda.c
+index a8ee733..c603289 100644
+--- a/drivers/gpio/gpio-rda.c
++++ b/drivers/gpio/gpio-rda.c
+@@ -261,7 +261,7 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct gpio_irq_chip *girq;
+ 	struct rda_gpio *rda_gpio;
+-	u32 ngpios;
++	u32 ngpios, inputs;
+ 	int ret, id;
+ 
+ 	rda_gpio = devm_kzalloc(dev, sizeof(*rda_gpio), GFP_KERNEL);
+@@ -285,6 +285,10 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 
+ 	spin_lock_init(&rda_gpio->lock);
+ 
++	/* Outputs of the bootloader that nothing on this board needs */
++	if (!device_property_read_u32(dev, "rda,start-as-input", &inputs))
++		writel_relaxed(inputs, rda_gpio->base + RDA_GPIO_OEN_SET_IN);
++
+ 	config = (struct gpio_generic_chip_config) {
+ 		.dev = dev,
+ 		.sz = 4,

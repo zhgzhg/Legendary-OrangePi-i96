@@ -1,1 +1,4 @@
 SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
+# The same for the files in /sys/class/gpio, which OPi.GPIO and older programs use
+SUBSYSTEM=="gpio", KERNEL=="gpiochip[0-9]*", ACTION=="add", RUN+="/bin/sh -c 'cd /sys/class/gpio && chgrp gpio export unexport && chmod 220 export unexport'"
+SUBSYSTEM=="gpio", KERNEL=="gpio[0-9]*", ACTION=="add", RUN+="/bin/sh -c 'cd /sys%p && for f in direction value edge active_low; do [ ! -e $$f ] || { chgrp gpio $$f && chmod 660 $$f; }; done'"

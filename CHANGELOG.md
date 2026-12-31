@@ -17,8 +17,12 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Linux 6.18: a driver for the SPI controller. The SPI port of the 40-pin header is `/dev/spidev0.0`, from 98 kHz to 50 MHz.
 - Linux 6.18: a Bluetooth driver for the RDA5991g. It starts Bluetooth without a separate program and works with speakers and phones. The image contains what is needed to play sound on a Bluetooth speaker.
 - Linux 6.18: CPU frequency scaling with 329, 395, 494 and 988 MHz.
+- Linux 6.18: GPIO on the 40-pin header. The pins switch to GPIO when a program asks for them, except for those that SPI, I2C or a serial port uses. They are called `PIN_3` to `PIN_34`, and the numbers in `/sys/class/gpio` are those of the 3.10 kernel.
+- Linux 6.18: the two I2C ports of the 40-pin header, as `/dev/i2c-1` (pins 15 and 17) and `/dev/i2c-2` (pins 19 and 21).
+- Debian 13: WiringPi and its `gpio` command, from [zhgzhg/WiringOP-i96](https://github.com/zhgzhg/WiringOP-i96). It now works with both kernels and with all 30 GPIO pins, including interrupts, software PWM, SPI and I2C. The LEDs have numbers too: wPi 32, 33 and 35.
+- Debian 13: the Python library OPi.GPIO, from [Farnsworth9qc/OPi.GPIO](https://github.com/Farnsworth9qc/OPi.GPIO), and access to the GPIO pins for users in the group `gpio`.
 - Linux 6.18: the three green LEDs as `green:led2`, `green:led3` and `green:led5`, and the general purpose outputs.
-- Documentation: the layout and the voltage (2.8 V) of the 40-pin header, with a warning about the wrong pinout picture on orangepi.org.
+- Documentation: a [diagram of the 40-pin header](README.md#40-pin-header) with all pin numbers, the voltage (2.8 V), the pins that need care and the numbers of the LEDs, and a warning about the wrong pinout picture on orangepi.org.
 - Documentation: how the crystal, WiFi, Bluetooth and USB were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
 - Tools: `clock_ppm.py`, `radio_watch.py`, `bt_speed.py` and `bt_split.py` for these measurements, and `regdump.py`, which prints hardware registers.
 - Tools: two skills for AI coding agents such as Claude Code, in [`.claude/skills`](.claude/skills). `i96-serial-console` runs commands, copies files and starts test kernels over the serial console, and corrects the characters that the console loses. `i96-test-kernel` installs a kernel over the network and checks it. Their scripts also work without an agent.
@@ -26,8 +30,8 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 
 ### Changed
 
-- Debian 13: GPIO is controlled with `gpiod`. WiringPi, OPi.GPIO and opio do not work with Linux 6.18 yet.
 - Linux 6.18: the WiFi driver is adapted to the interfaces of this kernel.
+- Documentation: the main README is written in Markdown instead of HTML, so it can also be read as plain text.
 
 ### Fixed
 
@@ -40,6 +44,11 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Linux 6.18: the serial console could hang when it was opened again, because the serial driver (`rda-uart`) did not release its interrupt when the port was closed. It now does.
 - Linux 6.18: the serial ports ignored the requested speed, and their flow control did not work. The clock driver now sets the real rate of the UART clocks, and the serial driver calculates the speed from it and leaves the RTS signal alone when other settings change.
 - Linux 6.18: WiFi paused for 1.5 seconds every 32 seconds, because it searched for other access points even with a strong signal. The WiFi driver now reports the signal strength correctly, so it searches only while the signal is weaker than -70 dBm.
+- Linux 6.18: pins 24 and 28 to 34 of the 40-pin header always stayed at 0 V, because their supply V_LCD was off. The modem driver (`rda-mdsys`) now switches it on at the start, as the 3.10 kernel does.
+- Documentation: the command that clears Docker's data deleted nothing, because the shell of a normal user cannot read `/var/lib/docker` and so does not expand the `*`. The README now deletes as root and stops Docker first.
+- Linux 6.18: a program could wait for ever for an interrupt of a GPIO that has none, because the GPIO driver (`gpio-rda`) accepted all 32 lines of a bank. It now accepts only the 8 lines that have one, pins 26 and 27 among the free ones.
+- Linux 6.18: whenever the kernel changed the direction of a GPIO, the outputs that WiringPi or the bootloader had set in the same bank became inputs again. For example, `wiringPiISR()` switched off outputs. The GPIO driver (`gpio-rda`) wrote the direction of all 32 lines from its own copy. It now changes only the line in question.
+- Linux 6.18: the free pins 3 and 9 of the 40-pin header could be outputs at 0 V, because the bootloader (`mux_config`) leaves them so. The GPIO driver now makes them inputs at the start (`rda,start-as-input` in the device tree).
 - Linux 6.18: the board's clock and radio ran 53 ppm slow (4.6 seconds a day), because the calibration of the 26 MHz crystal is missing when the board starts from an SD card. A new driver now sets a fixed trim from the device tree (`rda,trim`), which brings the tested board to about 4 ppm. Other boards may differ a little.
 
 ## [1.38] - 2026-10-26

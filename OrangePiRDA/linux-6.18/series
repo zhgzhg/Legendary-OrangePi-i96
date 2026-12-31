@@ -67,3 +67,13 @@ i96-0023-wifi-rdawlan-stop-searching-for-networks-every-30-seconds.patch
 i96-0024-usb-core-sync-noncoherent-buffers-only-once-per-transfer.patch
 i96-0025-usb-musb-rda-add-a-parameter-to-allow-high-speed.patch
 i96-0026-ARM-dts-rda8810pl-orangepi-i96-limit-USB-to-full-speed.patch
+i96-0027-pinctrl-single-add-the-RDA8810PL-and-make-its-pins-exclusive.patch
+i96-0028-gpio-rda-only-the-first-eight-lines-of-a-bank-have-an-interrupt.patch
+i96-0029-gpio-rda-switch-the-pin-when-a-GPIO-is-requested.patch
+i96-0030-gpio-rda-take-the-GPIO-numbers-from-the-aliases.patch
+i96-0031-ARM-dts-rda8810pl-describe-the-pin-functions-of-all-banks.patch
+i96-0032-ARM-dts-rda8810pl-orangepi-i96-make-the-40-pin-header-usable.patch
+i96-0033-misc-rda-mdsys-add-the-supply-of-the-LCD-pins-as-a-regulator.patch
+i96-0034-gpio-rda-change-the-direction-of-one-line-only.patch
+i96-0035-gpio-rda-make-unused-outputs-of-the-bootloader-inputs.patch
+i96-0036-ARM-dts-rda8810pl-orangepi-i96-start-with-pins-3-and-9-as-inputs.patch

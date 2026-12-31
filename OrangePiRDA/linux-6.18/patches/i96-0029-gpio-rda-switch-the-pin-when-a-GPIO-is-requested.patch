@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 10:27:33 +0200
+Subject: [PATCH] gpio: rda: switch the pin when a GPIO is requested
+
+The pin of a GPIO kept the function that the bootloader had left. If that
+was not GPIO, a program could set the GPIO, but nothing happened at the
+pin. Now the pin controller switches it.
+
+The pin controller may turn up later than the GPIO driver, so its probe
+must be able to wait.
+---
+ drivers/gpio/gpio-rda.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpio/gpio-rda.c b/drivers/gpio/gpio-rda.c
+index a2fb179..cd9a3d8 100644
+--- a/drivers/gpio/gpio-rda.c
++++ b/drivers/gpio/gpio-rda.c
+@@ -258,7 +258,8 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 		.dirout = rda_gpio->base + RDA_GPIO_OEN_SET_OUT,
+ 		.dirin = rda_gpio->base + RDA_GPIO_OEN_SET_IN,
+ 		.flags = GPIO_GENERIC_READ_OUTPUT_REG_SET |
+-			 GPIO_GENERIC_UNREADABLE_REG_DIR,
++			 GPIO_GENERIC_UNREADABLE_REG_DIR |
++			 GPIO_GENERIC_PINCTRL_BACKEND,
+ 	};
+ 
+ 	ret = gpio_generic_chip_init(&rda_gpio->chip, &config);
+@@ -299,6 +300,7 @@ static const struct of_device_id rda_gpio_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, rda_gpio_of_match);
+ 
++/* The pin controller of a bank may turn up later, so the probe can wait */
+ static struct platform_driver rda_gpio_driver = {
+ 	.probe = rda_gpio_probe,
+ 	.driver = {
+@@ -307,7 +309,7 @@ static struct platform_driver rda_gpio_driver = {
+ 	},
+ };
+ 
+-module_platform_driver_probe(rda_gpio_driver, rda_gpio_probe);
++module_platform_driver(rda_gpio_driver);
+ 
+ MODULE_DESCRIPTION("RDA Micro GPIO driver");
+ MODULE_AUTHOR("Manivannan Sadhasivam <manivannan.sadhasivam@linaro.org>");

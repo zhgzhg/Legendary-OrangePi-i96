@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 10:27:33 +0200
+Subject: [PATCH] gpio: rda: only the first eight lines of a bank have an
+ interrupt
+
+The interrupt registers have room for eight lines per bank. The driver
+accepted interrupts on the other lines too, and shifted their bits into
+those of other lines or out of the register. A program waiting for such an
+interrupt waited for ever.
+---
+ drivers/gpio/gpio-rda.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/gpio/gpio-rda.c b/drivers/gpio/gpio-rda.c
+index 7b43f29..a2fb179 100644
+--- a/drivers/gpio/gpio-rda.c
++++ b/drivers/gpio/gpio-rda.c
+@@ -6,6 +6,7 @@
+  * Copyright (C) 2019 Manivannan Sadhasivam
+  */
+ 
++#include <linux/bitmap.h>
+ #include <linux/bitops.h>
+ #include <linux/gpio/driver.h>
+ #include <linux/gpio/generic.h>
+@@ -31,6 +32,7 @@
+ #define RDA_GPIO_LEVEL_SHIFT		24
+ 
+ #define RDA_GPIO_IRQ_MASK		0xff
++#define RDA_GPIO_IRQ_NR			8
+ 
+ /* Each bank consists of 32 GPIOs */
+ #define RDA_GPIO_BANK_NR	32
+@@ -207,6 +209,16 @@ static const struct irq_chip rda_gpio_irq_chip = {
+ 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
+ };
+ 
++static void rda_gpio_init_valid_mask(struct gpio_chip *chip,
++				     unsigned long *valid_mask,
++				     unsigned int ngpios)
++{
++	/* The registers have room for eight lines per bank, not more */
++	if (ngpios > RDA_GPIO_IRQ_NR)
++		bitmap_clear(valid_mask, RDA_GPIO_IRQ_NR,
++			     ngpios - RDA_GPIO_IRQ_NR);
++}
++
+ static int rda_gpio_probe(struct platform_device *pdev)
+ {
+ 	struct gpio_generic_chip_config config;
+@@ -264,6 +276,7 @@ static int rda_gpio_probe(struct platform_device *pdev)
+ 		gpio_irq_chip_set_chip(girq, &rda_gpio_irq_chip);
+ 		girq->handler = handle_bad_irq;
+ 		girq->default_type = IRQ_TYPE_NONE;
++		girq->init_valid_mask = rda_gpio_init_valid_mask;
+ 		girq->parent_handler = rda_gpio_irq_handler;
+ 		girq->parent_handler_data = rda_gpio;
+ 		girq->num_parents = 1;

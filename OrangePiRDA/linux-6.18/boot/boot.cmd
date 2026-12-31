@@ -22,9 +22,9 @@ if test "x${kernel}" = "x3.10"; then
 	ext2load mmc 0:1 ${kernel_addr} zImage
 	bootz ${kernel_addr} ${initrd_addr}
 else
-	# Linux 6.18 has no pin controller driver for this SoC. These are the
-	# pad settings of the 3.10 kernel with WiFi up, as found by the
-	# pantavisor/meta-orangepi-i96 project.
+	# These are the pad settings of the 3.10 kernel with WiFi up, as found by
+	# the pantavisor/meta-orangepi-i96 project. Linux 6.18 only sets the pins
+	# of the 40-pin header itself.
 	mw.l 11a09008 7fe0003f
 	mw.l 11a0900c 000210fc
 	mw.l 11a09010 3f00033f

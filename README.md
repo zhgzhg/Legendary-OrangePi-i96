@@ -36,7 +36,9 @@ both passwords:
 3. Sync time:
 
    ```bash
+   sudo systemctl stop ntp
    sudo ntpd -gq
+   sudo systemctl start ntp
    ```
 
 4. Set correct locale:
@@ -53,7 +55,7 @@ both passwords:
 
    Add your two letter country code (e.g. US) to the end of the bottom
    line (after the equals sign) that says `REGDOMAIN=`.
-   Press Ctrl+X then Y to save the file.
+   Press Ctrl+X, then Y and Enter to save the file.
 
 ## Docker Instructions
 
@@ -69,13 +71,105 @@ everything out (warning: will clear all Docker containers and data so
 only do this if you are installing for the first time):
 
 ```bash
-sudo rm -rf /var/lib/docker/*
-sudo systemctl restart docker
+sudo systemctl stop docker.socket docker.service
+sudo sh -c 'rm -rf /var/lib/docker/*'
+sudo systemctl start docker
 ```
 
 This will remove all of Docker's existing cache and regenerate it.
 It should start but it will be slow the first startup since it will
 rebuild the cache we just cleared.
+
+## 40-Pin Header
+
+This is the header seen from above, with the micro USB port at the top.
+The even pins are next to the edge of the board:
+
+```text
+                          micro USB end
+  wPi  GPIO  signal           pin   pin           signal  GPIO  wPi
+ -------------------------------------------------------------------
+             GND                 1 | 2                 GND
+   29    40  UART2 CTS     [1]   3 | 4        power button
+   26   104  UART2 TX      [2]   5 | 6               reset
+   27   103  UART2 RX      [2]   7 | 8             SPI CLK   2   12
+   28    41  UART2 RTS     [1]   9 | 10        SPI DI (in)   4   14
+   20    14  UART1 TX      [3]  11 | 12             SPI CS   6   15
+   21   102  UART1 RX      [3]  13 | 14       SPI DO (out)   3   13
+   10     0  I2C2 SCL           15 | 16           I2S LRCK   0   17
+   11     1  I2C2 SDA           17 | 18            I2S BCK   9   16
+   24    38  I2C3 SCL           19 | 20             I2S DO   3   19
+   25    39  I2C3 SDA           21 | 22             I2S DI   1   18
+    0    15  GPIO          [4]  23 | 24  [5]          GPIO   0    1
+    2    56  GPIO               25 | 26  [6]          GPIO   6    3
+   23    67  GPIO          [6]  27 | 28  [5]          GPIO   2   22
+    4    30  GPIO          [5]  29 | 30  [5]          GPIO   9    5
+    6    28  GPIO          [5]  31 | 32  [5]          GPIO   7    7
+    8    26  GPIO          [5]  33 | 34  [5]          GPIO   5    9
+             2.8 V         [7]  35 | 36      not connected
+             5 V           [8]  37 | 38      not connected
+             GND                39 | 40                GND
+ -------------------------------------------------------------------
+                            USB-A end
+```
+
+- **pin** is the position on the header, for `gpio -1`.
+- **GPIO** is the number in `/sys/class/gpio` and for `gpio -g`. It is
+  the same with both kernels.
+- **wPi** is the number in WiringPi, and for `gpio` without an option.
+- **signal** is what the pin is made for. Pins 3, 9, 16, 18, 20 and 22 to
+  34 are free for GPIO.
+
+The numbers in brackets mean:
+
+1. The bootloader makes this pin an output at 0 V until Linux starts, for
+   a few seconds. Put a resistor of about 1 kΩ in between if you connect
+   the output of another device.
+2. The serial console, with 921600 baud.
+3. The serial port of the Bluetooth chip. The chip drives pin 13, so
+   never make pin 13 an output.
+4. Bluetooth stops while this pin is at 1, because it is also the CTS
+   signal of the Bluetooth chip's serial port.
+5. This pin has a supply of its own, which Linux switches on when it
+   starts. Do not rely on its level before that.
+6. The only free pins with an interrupt. Programs have to read the others
+   again and again to notice a change, which WiringPi does every
+   millisecond.
+7. The supply of the signals. The 96Boards standard calls this pin
+   "+1.8V", but it has 2.8 V here.
+8. The supply for devices that need 5 V. Never connect it to a signal
+   pin.
+
+**The signals are 2.8 V, not 1.8 V as in the 96Boards standard.** Use a
+level shifter for 1.8 V, 3.3 V and 5 V devices, unless their datasheet
+allows 2.8 V signals and they never send more than 2.8 V to the board.
+
+**Do not use the pinout picture on orangepi.org's i96 page**
+(`Rectangle 741.png`). It shows the header of an Orange Pi with an
+Allwinner H3 chip: 3.3 V on pin 1, 5 V on pins 2 and 4, ground on pin 14.
+On the i96, pins 1 and 2 are ground, pin 4 is the power button, pin 14 is
+a signal, and the 5 V are on pin 37.
+
+### LEDs
+
+The three green LEDs are not on the header, but they have WiringPi numbers
+too, 30 plus the number in their name:
+
+| LED | wPi | GPIO | after the start |
+|---|---|---|---|
+| led2 | 32 | 126 | off |
+| led3 | 33 | 125 | on |
+| led5 | 35 | 101 | on |
+
+```bash
+gpio write 32 1
+```
+
+In a program this is `digitalWrite(32, HIGH)` after `wiringPiSetup()`.
+`softPwmCreate(32, 0, 100)` can dim the LED.
+
+Linux 6.18 also has the LEDs as `/sys/class/leds/green:led2` and so on. It
+does not notice what WiringPi does, so use only one of the two ways.
 
 ## Debian 11 Extended LTS
 
@@ -86,7 +180,7 @@ Upgrading to a newer Debian is not an option: from Debian 12 on,
 systemd needs Linux 3.15 or newer and the i96 kernel is 3.10.
 
 Images built from this repository use Freexian's
-[Extended LTS](https://www.freexian.com/lts/extended/)repository
+[Extended LTS](https://www.freexian.com/lts/extended/) repository
 instead. It carries the full Debian 11 archive plus security updates
 until June 2031, for the base system and the packages used by Freexian's
 paying customers. It is not an official Debian service.
@@ -187,12 +281,13 @@ The changes of all versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 The files under `OrangePiRDA/kernel` and `OrangePiRDA/uboot`
 are modified copies of files from the Orange Pi Linux kernel and U-Boot
-source trees (
-[OrangePiRDA_kernel](https://github.com/orangepi-xunlong/OrangePiRDA_kernel),
-[OrangePiRDA_uboot](https://github.com/orangepi-xunlong/OrangePiRDA_uboot)
-) and stay under those projects' GPL licenses (GPL-2.0 for the Linux
-kernel). The MIT license in `LICENSE` covers the rest
-of this repository.
+source trees
+([OrangePiRDA_kernel](https://github.com/orangepi-xunlong/OrangePiRDA_kernel),
+[OrangePiRDA_uboot](https://github.com/orangepi-xunlong/OrangePiRDA_uboot)).
+The files under `OrangePiRDA/linux-6.18/patches` are changes to the
+Linux kernel. All of these stay under those projects' GPL licenses
+(GPL-2.0 for the Linux kernel). The MIT license in `LICENSE` covers the
+rest of this repository.
 
 ## Credits
 
@@ -231,8 +326,12 @@ outdated (although the kernel still is).
 
 Is it enough? You'll have to judge for yourself if it's enough but it is
 enough to make this a decent headless Bullseye board with one working
-high speed USB 2.0 port. The original ones really weren't which is why
-this was born.
+USB port. The original ones really weren't which is why this was born.
+
+The port supports high speed USB 2.0 (480 Mbit/s), but the board tested
+loses packets at that speed. The new image with Linux 6.18 therefore
+runs it at full speed (12 Mbit/s), see its
+[README](OrangePiRDA/linux-6.18/README.md#usb).
 
 - [The original Legendary-OrangePi-i96 repository](https://github.com/TheRemote/Legendary-OrangePi-i96) over which this one improves.
 - [Credit to Gabor Hidvegi for the patch itself](https://forum.armbian.com/topic/3232-orange-pi-2g-iot/page/6/) as I found his patch (which wasn't as effective for the 2G version as he would have liked due to the modem initialization dropping the speed) to be working as-is for the regular i96 without the 2G modem present.

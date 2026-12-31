@@ -16,6 +16,11 @@ set -euo pipefail
 SUITE=trixie
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
 KEYRING=${KEYRING:-/usr/share/keyrings/debian-archive-keyring.gpg}
+# WiringPi and a Python GPIO library for this board. Paths of local copies work too.
+WIRINGOP=${WIRINGOP:-https://github.com/zhgzhg/WiringOP-i96}
+WIRINGOP_COMMIT=3eb58f744c8606eccbaf87b4996907b8be94c95a
+OPIGPIO=${OPIGPIO:-https://github.com/Farnsworth9qc/OPi.GPIO}
+OPIGPIO_COMMIT=cf89713bf16656ac7769905ca4baf6037e77634a
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ $# = 3 ] || { sed -n '3,13s/^# \{0,1\}//p' "$0"; exit 2; }
 KERNEL=$(realpath "$1"); BASE=$(realpath "$2"); OUT=$(realpath -m "$3")
@@ -57,6 +62,12 @@ rm -f "$ROOT/etc/resolv.conf"; cp -L /etc/resolv.conf "$ROOT/etc/resolv.conf"
 printf '#!/bin/sh\nexit 101\n' > "$ROOT/usr/sbin/policy-rc.d"; chmod 755 "$ROOT/usr/sbin/policy-rc.d"
 echo force-unsafe-io > "$ROOT/etc/dpkg/dpkg.cfg.d/build"
 sed 's/#.*//' "$HERE/packages" > "$ROOT/tmp/packages"
+source_of() { # URL COMMIT NAME
+	rm -rf "$WORK/$3"; git clone -q "$1" "$WORK/$3"; mkdir "$ROOT/tmp/$3"
+	git -C "$WORK/$3" archive "$2" | tar -C "$ROOT/tmp/$3" -xf -
+}
+source_of "$WIRINGOP" "$WIRINGOP_COMMIT" wiringop
+source_of "$OPIGPIO" "$OPIGPIO_COMMIT" opigpio
 cat > "$ROOT/tmp/setup" <<'SETUP'
 #!/bin/bash
 set -euo pipefail
@@ -68,6 +79,8 @@ apt-get -qy dist-upgrade
 apt-get -qy install --no-install-recommends $(cat /tmp/packages)
 apt-get -qy autoremove --purge
 apt-get clean
+(cd /tmp/wiringop && ./build OrangePi_i96) > /tmp/wiringop.log 2>&1 || { tail -20 /tmp/wiringop.log; exit 1; }
+pip install -q --use-pep517 --no-index --no-deps --no-build-isolation --break-system-packages --root-user-action=ignore /tmp/opigpio
 
 groupadd -rf gpio
 groupadd -rf spi

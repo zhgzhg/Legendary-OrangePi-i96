@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 10:27:33 +0200
+Subject: [PATCH] ARM: dts: rda8810pl-orangepi-i96: make the 40-pin header
+ usable
+
+- The pins of the header can be used as GPIOs, except for those of SPI2,
+  I2C2, I2C3, UART1 and UART2. The other pins of the banks belong to
+  devices on the board and are not touched.
+- The lines are called PIN_3 to PIN_34, after the pins of the header.
+- The GPIO numbers are those of the vendor's kernel.
+- I2C2 and I2C3 are enabled, as /dev/i2c-1 and /dev/i2c-2.
+---
+ .../dts/unisoc/rda8810pl-orangepi-i96.dts     | 105 +++++++++++++++++-
+ 1 file changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 62ad536..ac3779d 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -14,6 +14,16 @@ / {
+ 	model = "Orange Pi i96";
+ 
+ 	aliases {
++		/* The numbers in /sys/class/gpio are those of the vendor kernel */
++		gpio0 = &gpioa;
++		gpio1 = &gpiob;
++		gpio2 = &gpiod;
++		gpio3 = &gpioc;
++		gpio4 = &gpo;
++		/* 0 is the WiFi chip, 1 and 2 are on the 40-pin header */
++		i2c0 = &i2c1;
++		i2c1 = &i2c2;
++		i2c2 = &i2c3;
+ 		serial0 = &uart2;
+ 		serial1 = &uart1;
+ 		serial2 = &uart3;
+@@ -58,6 +68,10 @@ linux,cma {
+ 		};
+ 	};
+ 
++	header_pins: gpio-range {
++		#pinctrl-single,gpio-range-cells = <3>;
++	};
++
+ 	/*
+ 	 * Named as printed on the board. Each pin has a pull-up, so an LED is
+ 	 * on until something drives its pin low.
+@@ -98,6 +112,73 @@ uart_clk: uart-clk {
+ 	};
+ };
+ 
++/*
++ * The 40-pin header. Its pins become GPIOs when a program asks for them,
++ * except for those that a device below uses. The other pins of the banks
++ * belong to the devices on the board and keep their function.
++ */
++&gpioa {
++	gpio-line-names =
++		/*  0 */ "PIN_15", "PIN_17", "PIN_8", "PIN_14",
++		/*  4 */ "PIN_10", "", "PIN_12", "",
++		/*  8 */ "", "PIN_18", "PIN_16", "PIN_22",
++		/* 12 */ "", "PIN_20", "PIN_11", "PIN_23",
++		/* 16 */ "", "", "", "",
++		/* 20 */ "PIN_24", "", "PIN_28", "",
++		/* 24 */ "", "PIN_34", "PIN_33", "PIN_32",
++		/* 28 */ "PIN_31", "PIN_30", "PIN_29";
++};
++
++&pinmux_a {
++	pinctrl-single,gpio-range =
++		<&header_pins 0 5 1>,
++		<&header_pins 6 1 1>,
++		<&header_pins 9 3 1>,
++		<&header_pins 13 3 1>,
++		<&header_pins 20 1 1>,
++		<&header_pins 22 1 1>,
++		<&header_pins 25 6 1>;
++};
++
++&gpiob {
++	gpio-line-names =
++		/*  0 */ "", "", "", "",
++		/*  4 */ "", "", "PIN_19", "PIN_21",
++		/*  8 */ "PIN_3", "PIN_9", "", "",
++		/* 12 */ "", "", "", "",
++		/* 16 */ "", "", "", "",
++		/* 20 */ "", "", "", "",
++		/* 24 */ "PIN_25";
++};
++
++&pinmux_b {
++	pinctrl-single,gpio-range =
++		<&header_pins 6 4 1>,
++		<&header_pins 24 1 1>;
++};
++
++&gpioc {
++	gpio-line-names =
++		/*  0 */ "", "", "", "",
++		/*  4 */ "", "", "PIN_13", "PIN_7",
++		/*  8 */ "PIN_5";
++};
++
++&pinmux_c {
++	pinctrl-single,gpio-range =
++		<&header_pins 6 3 1>;
++};
++
++&gpiod {
++	gpio-line-names =
++		/*  0 */ "", "", "PIN_26", "PIN_27";
++};
++
++&pinmux_d {
++	pinctrl-single,gpio-range =
++		<&header_pins 2 2 1>;
++};
++
+ &mmc1 {
+ 	status = "okay";
+ 	no-sdio;
+@@ -169,6 +250,20 @@ bt_rf: bluetooth@16 {
+ 	};
+ };
+ 
++/* On pins 15 (SCL) and 17 (SDA) of the 40-pin header */
++&i2c2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c2_pins>;
++	status = "okay";
++};
++
++/* On pins 19 (SCL) and 21 (SDA) of the 40-pin header */
++&i2c3 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c3_pins>;
++	status = "okay";
++};
++
+ /*
+  * One controller serves both the USB-A port and the micro USB connector.
+  * Only host mode is supported: GPO_1 drives the ID pin, low for host, and
+@@ -206,8 +301,13 @@ spidev@0 {
+ 	};
+ };
+ 
+-/* Wired to the Bluetooth half of the RDA5991, with RTS and CTS */
++/*
++ * Wired to the Bluetooth half of the RDA5991, which drives RXD. TXD and RXD
++ * are also on pins 11 and 13 of the 40-pin header.
++ */
+ &uart1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart1_tx_pins>, <&uart1_rx_pin>;
+ 	status = "okay";
+ 	clocks = <&ap_syscon CLK_UART1>;
+ 
+@@ -217,7 +317,10 @@ bluetooth {
+ 	};
+ };
+ 
++/* On pins 5 (TXD) and 7 (RXD) of the 40-pin header */
+ &uart2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart2_pins>;
+ 	status = "okay";
+ 	clocks = <&uart_clk>;
+ };

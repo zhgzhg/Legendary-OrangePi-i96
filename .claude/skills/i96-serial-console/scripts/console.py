@@ -5,7 +5,7 @@ One "record" process owns the serial port and writes everything the board
 prints to a log. All other commands talk to that process through files, so
 nothing is lost between them. See ../SKILL.md.
 """
-import argparse, base64, gzip, hashlib, json, os, pathlib, re, struct, subprocess, sys, time, zlib
+import argparse, base64, gzip, hashlib, json, os, pathlib, re, struct, subprocess, sys, textwrap, time, zlib
 
 REPO = pathlib.Path(__file__).resolve().parents[4]
 STATE = pathlib.Path(os.environ.get('I96_STATE', REPO / 'out' / 'console'))
@@ -314,7 +314,7 @@ class Board:
             size = 0
             while not m and len(self.new()) > size + 10 and time.time() < end:
                 size = len(self.new())      # still starting: only listen, Enter would stop U-Boot
-                self.wait(rb'login: $', 5)
+                self.wait(rb'login: ?$', 5)
             quiet = 0 if size else quiet + 1
             if text.startswith(b'RDA'):
                 raise Fail('The board is at the U-Boot prompt, not in Linux.')
@@ -469,9 +469,15 @@ class Board:
         for addr, value in pads:
             self.uboot(f'mw.l {addr} {value}')
             self.uboot_check(f'md.l {addr} 1', addr.encode() + b': ' + value.lower().zfill(8).encode() + rb'\b', f'Pad register {addr} is not {value}.')
-        self.uboot_check(f'setenv bootargs "{bootargs}"; printenv bootargs',
-                         rb'(?m)^bootargs=' + re.escape(bootargs.encode()) + rb'$', 'The kernel arguments arrived damaged.')
-        m = self.type(f'bootz {LOAD_ADDR}', rb'(login: |Kernel panic.*|U-Boot 2012)', 120)
+        # Lines of more than about 128 characters always lose some, so check the arguments in pieces
+        parts = textwrap.wrap(bootargs, 80, break_long_words=False, break_on_hyphens=False)
+        for i, p in enumerate(parts):
+            self.uboot_check(f'setenv args{i} "{p}"; printenv args{i}',
+                             rb'(?m)^args%d=' % i + re.escape(p.encode()) + rb'$', 'The kernel arguments arrived damaged.')
+        self.uboot_check('setenv bootargs "' + ' '.join('${args%d}' % i for i in range(len(parts))) + '"; printenv bootargs',
+                         rb'(?m)^bootargs=' + re.escape(bootargs[:60].encode()) + rb'.*' + re.escape(bootargs[-20:].encode()) + rb'$',
+                         'The kernel arguments arrived damaged.')
+        m = self.type(f'bootz {LOAD_ADDR}', rb'(login:|Kernel panic.*|U-Boot 2012)', 120)
         if not m or not m.group(1).startswith(b'login'):
             raise Fail('The kernel did not start: ' + (m.group(1).decode() if m else 'no login prompt after 120 s') +
                        '\n' + tail_text(25))
@@ -506,6 +512,7 @@ KEYS = {'enter': b'\r', 'ctrl-c': b'\x03', 'ctrl-d': b'\x04', 'esc': b'\x1b', 's
 
 
 def main():
+    sys.stdout.reconfigure(errors='replace')     # damaged characters from the board
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest='do', required=True)
     c = s.add_parser('record', help='own the serial port and log it; runs until it is stopped')

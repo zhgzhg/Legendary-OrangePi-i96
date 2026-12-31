@@ -55,6 +55,7 @@ Then test what the change could have broken. The board has **one USB port**, so 
 | Card reader | read 100 MB twice with `dd ... iflag=direct`, compare the checksums | 0.9 to 1.0 MB/s, no I/O errors |
 | Webcam | `scripts/check-webcam.py`, runs on the board | about 6 pictures per second at 320x240 and 15 at 160x120, none damaged |
 | WiFi | download over `wlan0`, `tools/radio_watch.py` | about 1.4 MB/s; some lost packets are normal for this board |
+| 40-pin header | `scripts/check-gpio.py`, runs on the board, only while **nothing is connected to the header** | 93 pin tests, 0 faults |
 | SD card | write and read 12 MB with `sync`, `fstrim -v /` | 5 s, no `mmc` errors |
 
 [`tools/MEASURING.md`](../../../OrangePiRDA/linux-6.18/tools/MEASURING.md) has the methods and the results so far.

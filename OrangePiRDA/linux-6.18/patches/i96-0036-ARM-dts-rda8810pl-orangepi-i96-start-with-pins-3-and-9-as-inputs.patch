@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 11:38:35 +0200
+Subject: [PATCH] ARM: dts: rda8810pl-orangepi-i96: start with pins 3 and 9 as
+ inputs
+
+The bootloader makes them outputs at 0 V, although they are free pins of the
+40-pin header. The same applies to GPIO A12 and B4, which are not on the
+header.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 214c1a2..5e4392d 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -127,6 +127,8 @@ &gpioa {
+ 		/* 20 */ "PIN_24", "", "PIN_28", "",
+ 		/* 24 */ "", "PIN_34", "PIN_33", "PIN_32",
+ 		/* 28 */ "PIN_31", "PIN_30", "PIN_29";
++	/* The bootloader leaves 12 as an output */
++	rda,start-as-input = <0x1000>;
+ };
+ 
+ &pinmux_a {
+@@ -149,6 +151,8 @@ &gpiob {
+ 		/* 16 */ "", "", "", "",
+ 		/* 20 */ "", "", "", "",
+ 		/* 24 */ "PIN_25";
++	/* The bootloader leaves 4, 8 (PIN_3) and 9 (PIN_9) as outputs */
++	rda,start-as-input = <0x310>;
+ };
+ 
+ &pinmux_b {

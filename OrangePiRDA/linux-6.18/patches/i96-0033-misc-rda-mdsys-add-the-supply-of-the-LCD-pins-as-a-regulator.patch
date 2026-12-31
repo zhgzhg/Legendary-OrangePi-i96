@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 10:35:41 +0200
+Subject: [PATCH] misc: rda-mdsys: add the supply of the LCD pins as a
+ regulator
+
+Pins 24 and 28 to 34 of the 40-pin header of the Orange Pi i96 are pins
+of the LCD interface and have a supply of their own, V_LCD. Without it
+they stay at 0 V whatever the GPIO says. The vendor's kernel switches it
+on at every start, so do the same.
+
+The modem controls the supply. It cannot be asked for the state, so the
+driver remembers it.
+---
+ .../dts/unisoc/rda8810pl-orangepi-i96.dts     | 13 +++
+ drivers/misc/Kconfig                          |  1 +
+ drivers/misc/rda-mdsys.c                      | 82 +++++++++++++++++++
+ 3 files changed, 96 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index ac3779d..214c1a2 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -214,6 +214,19 @@ &mmc2 {
+  */
+ &mdsys {
+ 	status = "okay";
++
++	regulators {
++		/*
++		 * V_LCD supplies the pins of the LCD interface: 24 and 28 to
++		 * 34 of the 40-pin header. Without it they have no output.
++		 */
++		lcd {
++			regulator-name = "v_lcd";
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
++			regulator-always-on;
++		};
++	};
+ };
+ 
+ /*
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 5344755..c6eab0f 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -60,6 +60,7 @@ config DUMMY_IRQ
+ config RDA_MDSYS
+ 	bool "RDA8810PL modem msys command client"
+ 	depends on ARCH_RDA || COMPILE_TEST
++	depends on REGULATOR
+ 	help
+ 	  Minimal AP-side client for the RDA8810PL modem coprocessor's
+ 	  mdcom mailbox / msys command protocol. The modem owns the PMU
+diff --git a/drivers/misc/rda-mdsys.c b/drivers/misc/rda-mdsys.c
+index 7dc3baa..93a5820 100644
+--- a/drivers/misc/rda-mdsys.c
++++ b/drivers/misc/rda-mdsys.c
+@@ -32,6 +32,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/rda-mdsys.h>
++#include <linux/regulator/driver.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ 
+@@ -97,6 +98,8 @@ struct rda_mdsys {
+ 
+ 	bool running;
+ 	u32 version;
++
++	unsigned long supplies;		/* pm ids that are on */
+ };
+ 
+ static struct rda_mdsys *g_mdsys;
+@@ -436,6 +439,81 @@ static struct attribute *rda_mdsys_attrs[] = {
+ };
+ ATTRIBUTE_GROUPS(rda_mdsys);
+ 
++/* ---- supplies --------------------------------------------------------- */
++
++static int rda_mdsys_supply_set(struct regulator_dev *rdev, bool on)
++{
++	struct rda_mdsys *md = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++	int ret;
++
++	ret = rda_mdsys_pm_enable(id, on);
++	if (!ret)
++		assign_bit(id, &md->supplies, on);
++
++	return ret;
++}
++
++static int rda_mdsys_supply_enable(struct regulator_dev *rdev)
++{
++	return rda_mdsys_supply_set(rdev, true);
++}
++
++static int rda_mdsys_supply_disable(struct regulator_dev *rdev)
++{
++	return rda_mdsys_supply_set(rdev, false);
++}
++
++/* The modem cannot be asked for the state, all are off after a start */
++static int rda_mdsys_supply_is_enabled(struct regulator_dev *rdev)
++{
++	struct rda_mdsys *md = rdev_get_drvdata(rdev);
++
++	return test_bit(rdev_get_id(rdev), &md->supplies);
++}
++
++static const struct regulator_ops rda_mdsys_supply_ops = {
++	.enable = rda_mdsys_supply_enable,
++	.disable = rda_mdsys_supply_disable,
++	.is_enabled = rda_mdsys_supply_is_enabled,
++};
++
++/* USB and the combo chip have drivers that switch their own supplies */
++static const struct regulator_desc rda_mdsys_supplies[] = {
++	{
++		.name = "v_lcd",
++		.of_match = "lcd",
++		.regulators_node = "regulators",
++		.id = RDA_MDSYS_PM_ID_LCD,
++		.type = REGULATOR_VOLTAGE,
++		.owner = THIS_MODULE,
++		.ops = &rda_mdsys_supply_ops,
++		.n_voltages = 1,
++		.fixed_uV = 2800000,
++	},
++};
++
++static int rda_mdsys_register_supplies(struct rda_mdsys *md)
++{
++	struct regulator_config config = {
++		.dev = md->dev,
++		.driver_data = md,
++	};
++	struct regulator_dev *rdev;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(rda_mdsys_supplies); i++) {
++		rdev = devm_regulator_register(md->dev, &rda_mdsys_supplies[i],
++					       &config);
++		if (IS_ERR(rdev))
++			return dev_err_probe(md->dev, PTR_ERR(rdev),
++					     "cannot register %s\n",
++					     rda_mdsys_supplies[i].name);
++	}
++
++	return 0;
++}
++
+ /* ---- probe ----------------------------------------------------------- */
+ 
+ /*
+@@ -532,6 +610,10 @@ static int rda_mdsys_probe(struct platform_device *pdev)
+ 			 md->version);
+ 	}
+ 
++	/* WiFi and USB work without these, so only complain about a failure */
++	if (md->running)
++		rda_mdsys_register_supplies(md);
++
+ 	return 0;
+ }
+ 

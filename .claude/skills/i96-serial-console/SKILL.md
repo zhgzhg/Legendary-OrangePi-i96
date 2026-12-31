@@ -26,7 +26,7 @@ Below, `console.py` stands for the full call as above. Add `-h` for the options.
 | `run 'COMMAND'` | logs in if needed, runs the command, prints its exact output (stdout and stderr), returns its exit code |
 | `run - < script.sh` | the same for a script, without quoting problems |
 | `put LOCAL REMOTE`, `get REMOTE LOCAL` | copies a small file, about 1 to 2 kB/s, checked with MD5 |
-| `wait REGEX --timeout S` | waits for **new** output, for example `'login: $'` after a restart |
+| `wait REGEX --timeout S` | waits for **new** output, for example `'login:'` after a restart |
 | `tail [LINES]` | the end of the log, for looking only |
 | `key ctrl-c` | types one key, also `enter`, `ctrl-d`, `esc`, `space` |
 | `uboot ['LINE' ...]` | restarts the board, stops at the U-Boot prompt and runs these commands there; `boot` as the last one starts Linux |
