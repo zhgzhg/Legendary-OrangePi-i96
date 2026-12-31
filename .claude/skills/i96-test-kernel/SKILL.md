@@ -61,6 +61,7 @@ The other position of the board's DIP switch gives a network without any adapter
 | WiFi | download over `wlan0`, `tools/radio_watch.py` | about 1.4 MB/s; some lost packets are normal for this board |
 | USB WiFi adapter | `scripts/check-usb-wifi.sh`, runs on the board; `ap` starts a hotspot, then a phone downloads a file with a new name, and is pinged while its screen is off | 0.5 to 0.8 MB/s, at least 50 of 60 pings, no `VBUS_ERROR`, no `error beacon valid`. A network that a PC finds is no proof of beacons |
 | 40-pin header | `scripts/check-gpio.py`, runs on the board, only while **nothing is connected to the header** | 93 pin tests, 0 faults |
+| I2S | `i96-overlay load /usr/local/share/i96-overlays/i2s.dts`, then `scripts/check-i2s.py loop` on the board (30 s); `mic` shows the levels of a connected microphone while the user speaks or claps, and does not store the sound | "all right"; a quiet room is at about -74 dB, a clap well above -40 |
 | SD card | write and read 12 MB with `sync`, `fstrim -v /` | 5 s, no `mmc` errors |
 
 [`tools/MEASURING.md`](../../../OrangePiRDA/linux-6.18/tools/MEASURING.md) has the methods and the results so far.

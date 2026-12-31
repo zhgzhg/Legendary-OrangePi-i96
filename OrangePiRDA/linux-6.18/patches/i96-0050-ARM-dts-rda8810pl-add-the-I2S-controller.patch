@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 21:27:25 +0200
+Subject: [PATCH] ARM: dts: rda8810pl: add the I2S controller
+
+It is disabled, because its pins can also be GPIOs. On the Orange
+Pi i96, a device tree overlay enables it and describes the chip on the
+40-pin header.
+---
+ .../dts/unisoc/rda8810pl-orangepi-i96.dts     |  9 +++++++
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi       | 24 +++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index cdbf100..940aebb 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -281,6 +281,15 @@ &i2c3 {
+ 	status = "okay";
+ };
+ 
++/*
++ * On the 40-pin header: LRCK on pin 16, BCK on 18, DO on 20 and DI on 22. Only
++ * enabled by a device tree overlay, which also describes the connected chip.
++ */
++&i2s {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2s_pins>;
++};
++
+ /*
+  * One controller serves both the USB-A port and the micro USB connector, and
+  * the DIP switch connects it to one of them: 1-4 off and 5-8 on for USB-A,
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+index 00ea08a..4d8cab1 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
++++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+@@ -53,6 +53,13 @@ opp-988000000 {
+ 		};
+ 	};
+ 
++	/* Runs all the time. The firmware of the modem has set it up. */
++	audio_pll: audio-pll {
++		compatible = "fixed-clock";
++		clock-frequency = <24576000>;
++		#clock-cells = <0>;
++	};
++
+ 	usb_phy: usb-phy {
+ 		compatible = "usb-nop-xceiv";
+ 		#phy-cells = <0>;
+@@ -155,6 +162,11 @@ spi2_pins: spi2-pins {
+ 				pinctrl-single,bits = <0x0 0x0 0x1c>;
+ 			};
+ 
++			/* BCK on GPIO_A9, LRCK on A10, DI on A11, DO on A13 */
++			i2s_pins: i2s-pins {
++				pinctrl-single,bits = <0x0 0x0 0x2e00>;
++			};
++
+ 			/* TXD on GPIO_A14 and RTS on GPIO_A16, without CTS */
+ 			uart1_tx_pins: uart1-tx-pins {
+ 				pinctrl-single,bits = <0x0 0x0 0x14000>;
+@@ -304,6 +316,18 @@ i2c3: i2c@70000 {
+ 			clock-frequency = <100000>;
+ 			status = "disabled";
+ 		};
++
++		i2s: i2s@e0000 {
++			compatible = "rda,8810pl-i2s";
++			reg = <0xe0000 0x1000>, <0xf0000 0x1000>;
++			reg-names = "aif", "dma";
++			interrupts = <29 IRQ_TYPE_LEVEL_HIGH>,
++				     <30 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "rx", "tx";
++			clocks = <&audio_pll>;
++			#sound-dai-cells = <0>;
++			status = "disabled";
++		};
+ 	};
+ 
+ 	apb@20a00000 {

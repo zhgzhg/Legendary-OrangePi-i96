@@ -1,0 +1,66 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * Sound chips with I2S on the 40-pin header:
+ *
+ *   LRCK (WS, LRC) pin 16, BCK (SCK) pin 18,
+ *   DO pin 20, to DIN of a DAC or an amplifier,
+ *   DI pin 22, from DOUT (SD, DA) of a microphone
+ *
+ * The signals of the board are 2.8 V, and it must never get more.
+ *
+ * This is one sound card "I2S" with two devices: hw:I2S,0 plays through the
+ * DAC and hw:I2S,1 records from the microphone. If you have only one of them,
+ * delete the dai-link of the other one. The last one becomes device 0.
+ */
+&i2s {
+	status = "okay";
+};
+
+&{/} {
+	i2s_microphone: i2s-microphone {
+		/* Any microphone that sends I2S and needs no settings */
+		compatible = "dmic-codec";
+		#sound-dai-cells = <0>;
+	};
+
+	i2s_dac: i2s-dac {
+		/* PCM5102A, or maxim,max98357a for that amplifier */
+		compatible = "ti,pcm5102a";
+		#sound-dai-cells = <0>;
+	};
+
+	sound-i2s {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "I2S";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		simple-audio-card,dai-link@0 {
+			reg = <0>;
+			format = "i2s";
+
+			cpu {
+				sound-dai = <&i2s>;
+			};
+
+			codec {
+				sound-dai = <&i2s_microphone>;
+			};
+		};
+
+		simple-audio-card,dai-link@1 {
+			reg = <1>;
+			format = "i2s";
+
+			cpu {
+				sound-dai = <&i2s>;
+			};
+
+			codec {
+				sound-dai = <&i2s_dac>;
+			};
+		};
+	};
+};

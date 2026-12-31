@@ -5,13 +5,14 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | Works | Does not work yet |
 |---|---|
 | SD card, including TRIM | Camera, NAND |
-| USB host at 12 Mbit/s (Ethernet, card reader, webcam and mice tested) | Audio on the 40-pin header (I2S) |
-| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
-| The board as a keyboard, mouse, network adapter or serial port of a PC | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
-| WiFi as a client | Bluetooth headset microphones |
+| USB host at 12 Mbit/s (Ethernet, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
+| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | Bluetooth headset microphones |
+| The board as a keyboard, mouse, network adapter or serial port of a PC | |
+| WiFi as a client | |
 | Bluetooth, for example speakers | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header (I2C only tested without a device) | |
+| [Sound over I2S](#sound-over-i2s) on the 40-pin header (playing only tested without a device) | |
 | LEDs, CPU frequency scaling | |
 | CAN modules with an MCP2515 (driver only tested without a module) | |
 | Swap file with compression in memory (zswap), Docker | |
@@ -23,13 +24,13 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
-- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, swap and SD card were measured, with the tools for it
+- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, I2S, swap and SD card were measured, with the tools for it
 
 ## Building
 
@@ -248,7 +249,40 @@ Linux only finds a chip on the 40-pin header, such as a CAN controller, when a d
     sudo i96-overlay list
     sudo i96-overlay unload my-chip
 
-All files in `/etc/i96-overlays` are loaded at each start. `/usr/local/share/i96-overlays` has an example.
+All files in `/etc/i96-overlays` are loaded at each start. `/usr/local/share/i96-overlays` has examples.
+
+### Sound over I2S
+
+The board has no socket for headphones, but a DAC, an amplifier or a microphone with I2S can be connected to the 40-pin header:
+
+| Pin | Signal | Names on modules |
+|---|---|---|
+| 16 | LRCK | WS, LRC, LCK, LR clock |
+| 18 | BCK | SCK, BCLK, CK |
+| 20 | DO | DIN, DI of a DAC or an amplifier |
+| 22 | DI | DOUT, SD, DA of a microphone |
+| 35 | 2.8 V | VCC, 3V of a microphone |
+| 39 | GND | GND, and L/R of a microphone: it then sends the left channel |
+
+Connect the wires only while the board is off. The signals are 2.8 V, and pin 37 has 5 V: never connect a microphone's supply to it.
+
+The example `i2s.dts` describes a PCM5102A DAC and a microphone. Then ALSA has a sound card `I2S`:
+
+    sudo cp /usr/local/share/i96-overlays/i2s.dts /etc/i96-overlays/
+    sudo i96-overlay load /etc/i96-overlays/i2s.dts
+    aplay -D plughw:I2S,0 sound.wav
+    arecord -D plughw:I2S,1 -c 1 -r 16000 -f S16_LE sound.wav
+
+If only one of the two is connected, delete the `dai-link` of the other one in the file. The remaining one is then device 0.
+
+- The rates 8, 12, 16, 24, 32, 48 and 96 kHz are exact. `plughw` converts all others, such as 44.1 kHz.
+- The controller handles 16 bits per channel. It reads the upper 16 of a microphone with 24 bits.
+- The board always provides the clocks, with 64 bit clocks per frame. It has no output for a master clock (MCLK), so use modules that do not need one.
+- Playing and recording at the same time works, but only at the same rate.
+- Use `-c 1` for one microphone. The other channel contains noise, because nothing drives the wire during that time.
+- The first half second of a microphone is often useless, until it has settled.
+
+Tested with a microphone with an MSM261S4030H0. No DAC was available: what the board sends was checked [at the pins](tools/MEASURING.md#i2s).
 
 ### CAN
 

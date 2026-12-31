@@ -1,4 +1,4 @@
-# How the clock, WiFi, Bluetooth, USB, swap and SD card were measured
+# How the clock, WiFi, Bluetooth, USB, I2S, swap and SD card were measured
 
 These tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
 
@@ -155,6 +155,17 @@ The console most likely stopped because of a loose wire at the serial adapter. I
 When `airspy_rx` ends, the kernel logs `broken !rx_reinit` and `Rx interrupt with no errors or packet!` once or more. These are packets that were still on their way. The next start worked each time.
 
 To see whether the few samples that arrive are good for anything, 512 of them at a time went through a Fourier transform. The receiver was tuned to five frequencies next to each other, and one signal stayed at the same place each time, so it was a real one.
+
+## I2S
+
+There is no documentation of the audio interface (AIF), and the vendor's drivers never use its pins, so its behaviour had to be measured. No instrument is needed for that: the input register of the GPIO bank (`0x2093000c`) shows the levels of the pins also while the audio interface uses them. A small C program that maps `/dev/mem` reads it 12 million times per second, enough to see every bit at 16 kHz (1 MHz bit clock) and most of them at 48 kHz.
+
+- **Clock.** The audio DMA controller played from memory while its address register was read. The bit clock can come from 100 MHz or from a PLL with 24.576 MHz, which the modem firmware has already started. Divided by 8 and by 64, the second one gives exactly 48 kHz.
+- **Playing.** With the settings one would expect, LRCK and DO changed at the rising edge of the bit clock. I2S devices read at that edge, so the driver inverts the clock.
+- **Recording.** A microphone was connected, and the bits at pin 22 were compared with the recorded samples. With a delay of 1, the setting for I2S, each sample began one bit too early. With 2, all samples were the same: 536 of 536 at 16 kHz and 1605 of 1605 at 48 kHz.
+- **Both together.** The chip can send what it plays to its own receiver (`Loopback Switch` in `amixer -c I2S`). `check-i2s.py loop`, from the [test skill](../../../.claude/skills/i96-test-kernel/scripts/check-i2s.py), plays random samples and compares them: no wrong bit at 8 to 96 kHz, nor in 45 seconds at 48 kHz while programs, the network and the SD card were busy. Only the first two samples of each playback are silent.
+
+The reset bits of the audio interface and of its DMA controller must stay alone: a driver that used them stopped the whole board.
 
 ## Swap
 

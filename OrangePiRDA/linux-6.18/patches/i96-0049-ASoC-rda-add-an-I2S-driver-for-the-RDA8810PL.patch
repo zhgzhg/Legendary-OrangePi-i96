@@ -1,0 +1,550 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 21:27:24 +0200
+Subject: [PATCH] ASoC: rda: add an I2S driver for the RDA8810PL
+
+The vendor kernel uses this audio interface only for the codec of the
+modem, which the Orange Pi i96 does not use. It can also drive the I2S
+pins on the 40-pin header. It has a DMA controller of its own, with one
+channel for each direction.
+
+The bit clock comes from a PLL of 24.576 MHz that the modem firmware has
+set up, so 8, 12, 16, 24, 32, 48 and 96 kHz are exact with 64 clocks per
+frame. The controller sends 16 bits per channel, and only its use as the
+clock provider is tested.
+
+By default the outputs change at the rising edge of the bit clock, the
+wrong one for I2S, and the receiver is one bit early. Both were measured
+at the pins.
+---
+ sound/soc/Kconfig           |   1 +
+ sound/soc/Makefile          |   1 +
+ sound/soc/rda/Kconfig       |   9 +
+ sound/soc/rda/Makefile      |   2 +
+ sound/soc/rda/rda8810-i2s.c | 469 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 482 insertions(+)
+ create mode 100644 sound/soc/rda/Kconfig
+ create mode 100644 sound/soc/rda/Makefile
+ create mode 100644 sound/soc/rda/rda8810-i2s.c
+
+diff --git a/sound/soc/Kconfig b/sound/soc/Kconfig
+index ce74818..7f15c21 100644
+--- a/sound/soc/Kconfig
++++ b/sound/soc/Kconfig
+@@ -123,6 +123,7 @@ source "sound/soc/meson/Kconfig"
+ source "sound/soc/mxs/Kconfig"
+ source "sound/soc/pxa/Kconfig"
+ source "sound/soc/qcom/Kconfig"
++source "sound/soc/rda/Kconfig"
+ source "sound/soc/renesas/Kconfig"
+ source "sound/soc/rockchip/Kconfig"
+ source "sound/soc/samsung/Kconfig"
+diff --git a/sound/soc/Makefile b/sound/soc/Makefile
+index 462322c..c6fa0f3 100644
+--- a/sound/soc/Makefile
++++ b/sound/soc/Makefile
+@@ -65,6 +65,7 @@ obj-$(CONFIG_SND_SOC)	+= mxs/
+ obj-$(CONFIG_SND_SOC)	+= kirkwood/
+ obj-$(CONFIG_SND_SOC)	+= pxa/
+ obj-$(CONFIG_SND_SOC)	+= qcom/
++obj-$(CONFIG_SND_SOC)	+= rda/
+ obj-$(CONFIG_SND_SOC)	+= renesas/
+ obj-$(CONFIG_SND_SOC)	+= rockchip/
+ obj-$(CONFIG_SND_SOC)	+= samsung/
+diff --git a/sound/soc/rda/Kconfig b/sound/soc/rda/Kconfig
+new file mode 100644
+index 0000000..71d5976
+--- /dev/null
++++ b/sound/soc/rda/Kconfig
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SND_SOC_RDA8810_I2S
++	tristate "RDA Micro RDA8810PL I2S controller"
++	depends on ARCH_RDA || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	select REGMAP_MMIO
++	help
++	  Say Y or M here for sound over the I2S pins of the RDA8810PL, which
++	  are on the 40-pin header of the Orange Pi i96.
+diff --git a/sound/soc/rda/Makefile b/sound/soc/rda/Makefile
+new file mode 100644
+index 0000000..69c45b6
+--- /dev/null
++++ b/sound/soc/rda/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SND_SOC_RDA8810_I2S) += rda8810-i2s.o
+diff --git a/sound/soc/rda/rda8810-i2s.c b/sound/soc/rda/rda8810-i2s.c
+new file mode 100644
+index 0000000..1d470dd
+--- /dev/null
++++ b/sound/soc/rda/rda8810-i2s.c
+@@ -0,0 +1,469 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * RDA Micro RDA8810PL I2S controller
++ *
++ * The audio interface (AIF) has its own DMA controller (AUIFC) with one
++ * channel for each direction. Each channel loops over a ring buffer and
++ * raises an interrupt at each quarter of it.
++ *
++ * Based on the registers in the RDA Microelectronics Linux 3.10 drivers
++ * (sound/soc/rda), which use the AIF only for the codec of the modem.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++/* AIF */
++#define AIF_CTRL			0x04
++#define AIF_CTRL_ENABLE			BIT(0)
++#define AIF_CTRL_TX_OFF			BIT(4)
++#define AIF_CTRL_PARALLEL_OUT_CLR	BIT(9)
++#define AIF_CTRL_PARALLEL_IN_CLR	BIT(11)
++#define AIF_CTRL_LOOP_BACK_SHIFT	31
++#define AIF_SERIAL			0x08
++#define AIF_SERIAL_MASTER		BIT(4)
++#define AIF_SERIAL_LEFT_L		BIT(6)
++#define AIF_SERIAL_RX_DLY		GENMASK(9, 8)
++#define AIF_SERIAL_TX_DLY		BIT(10)
++#define AIF_SERIAL_TX_MODE		GENMASK(13, 12)
++#define AIF_SERIAL_TX_MODE_STEREO	0
++#define AIF_SERIAL_TX_MODE_MONO_BOTH	2
++#define AIF_SERIAL_RX_MODE_MONO		BIT(14)
++#define AIF_SERIAL_BCK_LRCK		GENMASK(20, 16)
++#define AIF_BCK				0x14
++#define AIF_BCK_DIVIDER			GENMASK(10, 0)
++#define AIF_BCK_INVERT			BIT(16)
++#define AIF_BCK_SEL_PLL			BIT(20)
++#define AIF_BCK_PLL_CODEC		BIT(21)
++#define AIF_TX_STB			0x18
++
++/* AUIFC, one set of registers for each channel */
++#define DMA_CH(stream)			((stream) == SNDRV_PCM_STREAM_PLAYBACK ? 0x20 : 0)
++#define DMA_CONTROL			0x00
++#define DMA_CONTROL_ENABLE		BIT(0)
++#define DMA_CONTROL_DISABLE		BIT(1)
++#define DMA_STATUS			0x04
++#define DMA_START_ADDR			0x08
++#define DMA_FIFO_SIZE			0x0c
++#define DMA_INT_MASK			0x14
++#define DMA_INT_CLEAR			0x18
++#define DMA_CUR_ADDR			0x1c
++/* The same bits in DMA_STATUS, DMA_INT_MASK and DMA_INT_CLEAR */
++#define DMA_INT_END			BIT(8)
++#define DMA_INT_HALF			BIT(9)
++#define DMA_INT_QUARTER			BIT(10)
++#define DMA_INT_THREE_QUARTERS		BIT(11)
++#define DMA_INT_ALL			GENMASK(11, 8)
++
++#define RDA_I2S_BCK_LRCK		64
++#define RDA_I2S_BUFFER_MAX		SZ_128K
++
++struct rda_i2s {
++	struct regmap *aif;
++	void __iomem *dma;
++	struct clk *pll;
++	int irq[SNDRV_PCM_STREAM_LAST + 1];
++	struct snd_pcm_substream *substreams[SNDRV_PCM_STREAM_LAST + 1];
++	spinlock_t lock;	/* for running */
++	unsigned int running;
++};
++
++static void rda_i2s_dma_write(struct rda_i2s *i2s, int stream,
++			      unsigned int reg, u32 value)
++{
++	writel(value, i2s->dma + DMA_CH(stream) + reg);
++}
++
++static u32 rda_i2s_dma_read(struct rda_i2s *i2s, int stream, unsigned int reg)
++{
++	return readl(i2s->dma + DMA_CH(stream) + reg);
++}
++
++static irqreturn_t rda_i2s_irq(struct rda_i2s *i2s, int stream)
++{
++	u32 cause = rda_i2s_dma_read(i2s, stream, DMA_STATUS) & DMA_INT_ALL;
++
++	if (!cause)
++		return IRQ_NONE;
++
++	rda_i2s_dma_write(i2s, stream, DMA_INT_CLEAR, cause);
++	if (i2s->substreams[stream])
++		snd_pcm_period_elapsed(i2s->substreams[stream]);
++
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t rda_i2s_tx_irq(int irq, void *data)
++{
++	return rda_i2s_irq(data, SNDRV_PCM_STREAM_PLAYBACK);
++}
++
++static irqreturn_t rda_i2s_rx_irq(int irq, void *data)
++{
++	return rda_i2s_irq(data, SNDRV_PCM_STREAM_CAPTURE);
++}
++
++static const struct snd_pcm_hardware rda_i2s_hardware = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.period_bytes_min = 256,
++	.period_bytes_max = RDA_I2S_BUFFER_MAX / 2,
++	.periods_min = 2,
++	.periods_max = 4,
++	.buffer_bytes_max = RDA_I2S_BUFFER_MAX,
++};
++
++static const unsigned int rda_i2s_periods[] = { 2, 4 };
++
++static const struct snd_pcm_hw_constraint_list rda_i2s_period_list = {
++	.count = ARRAY_SIZE(rda_i2s_periods),
++	.list = rda_i2s_periods,
++};
++
++static int rda_i2s_open(struct snd_soc_component *component,
++			struct snd_pcm_substream *substream)
++{
++	struct rda_i2s *i2s = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	snd_soc_set_runtime_hwparams(substream, &rda_i2s_hardware);
++
++	ret = snd_pcm_hw_constraint_list(substream->runtime, 0,
++					 SNDRV_PCM_HW_PARAM_PERIODS,
++					 &rda_i2s_period_list);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_pcm_hw_constraint_step(substream->runtime, 0,
++					 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 16);
++	if (ret < 0)
++		return ret;
++
++	i2s->substreams[substream->stream] = substream;
++
++	return 0;
++}
++
++static int rda_i2s_close(struct snd_soc_component *component,
++			 struct snd_pcm_substream *substream)
++{
++	struct rda_i2s *i2s = snd_soc_component_get_drvdata(component);
++
++	synchronize_irq(i2s->irq[substream->stream]);
++	i2s->substreams[substream->stream] = NULL;
++
++	return 0;
++}
++
++static int rda_i2s_prepare(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream)
++{
++	struct rda_i2s *i2s = snd_soc_component_get_drvdata(component);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int stream = substream->stream;
++
++	rda_i2s_dma_write(i2s, stream, DMA_CONTROL, DMA_CONTROL_DISABLE);
++	rda_i2s_dma_write(i2s, stream, DMA_START_ADDR, runtime->dma_addr);
++	rda_i2s_dma_write(i2s, stream, DMA_FIFO_SIZE,
++			  snd_pcm_lib_buffer_bytes(substream));
++	rda_i2s_dma_write(i2s, stream, DMA_INT_CLEAR, DMA_INT_ALL);
++	rda_i2s_dma_write(i2s, stream, DMA_INT_MASK, runtime->periods == 4 ?
++			  DMA_INT_ALL : DMA_INT_HALF | DMA_INT_END);
++
++	return 0;
++}
++
++static int rda_i2s_trigger(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream, int cmd)
++{
++	struct rda_i2s *i2s = snd_soc_component_get_drvdata(component);
++	int stream = substream->stream;
++	unsigned long flags;
++	bool start;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		start = true;
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++		start = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	spin_lock_irqsave(&i2s->lock, flags);
++
++	rda_i2s_dma_write(i2s, stream, DMA_CONTROL, start ?
++			  DMA_CONTROL_ENABLE : DMA_CONTROL_DISABLE);
++	if (start)
++		i2s->running |= BIT(stream);
++	else
++		i2s->running &= ~BIT(stream);
++
++	/* Without a stream, the clocks stop too */
++	regmap_update_bits(i2s->aif, AIF_CTRL, AIF_CTRL_ENABLE | AIF_CTRL_TX_OFF,
++			   (i2s->running ? AIF_CTRL_ENABLE : 0) |
++			   (i2s->running & BIT(SNDRV_PCM_STREAM_PLAYBACK) ?
++			    0 : AIF_CTRL_TX_OFF));
++
++	spin_unlock_irqrestore(&i2s->lock, flags);
++
++	return 0;
++}
++
++static snd_pcm_uframes_t rda_i2s_pointer(struct snd_soc_component *component,
++					 struct snd_pcm_substream *substream)
++{
++	struct rda_i2s *i2s = snd_soc_component_get_drvdata(component);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	u32 pos = rda_i2s_dma_read(i2s, substream->stream, DMA_CUR_ADDR) -
++		  (u32)runtime->dma_addr;
++
++	/* The address of the end of the buffer is its start, too */
++	if (pos >= snd_pcm_lib_buffer_bytes(substream))
++		pos = 0;
++
++	return bytes_to_frames(runtime, pos);
++}
++
++static int rda_i2s_pcm_construct(struct snd_soc_component *component,
++				 struct snd_soc_pcm_runtime *rtd)
++{
++	return snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV,
++					      component->dev,
++					      RDA_I2S_BUFFER_MAX,
++					      RDA_I2S_BUFFER_MAX);
++}
++
++/* Sends what is played to the recording side, inside the chip */
++static const struct snd_kcontrol_new rda_i2s_controls[] = {
++	SOC_SINGLE("Loopback Switch", AIF_CTRL, AIF_CTRL_LOOP_BACK_SHIFT, 1, 0),
++};
++
++static const struct snd_soc_component_driver rda_i2s_component = {
++	.name = "rda-i2s",
++	.controls = rda_i2s_controls,
++	.num_controls = ARRAY_SIZE(rda_i2s_controls),
++	.open = rda_i2s_open,
++	.close = rda_i2s_close,
++	.prepare = rda_i2s_prepare,
++	.trigger = rda_i2s_trigger,
++	.pointer = rda_i2s_pointer,
++	.pcm_construct = rda_i2s_pcm_construct,
++	.legacy_dai_naming = 1,
++};
++
++static int rda_i2s_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct rda_i2s *i2s = snd_soc_dai_get_drvdata(dai);
++	bool invert_bck, left_l;
++	u32 serial;
++
++	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_BP_FP)
++		return -EINVAL;
++
++	/* The receiver needs one bit more than the format says */
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++		left_l = true;
++		serial = FIELD_PREP(AIF_SERIAL_RX_DLY, 2) | AIF_SERIAL_TX_DLY;
++		break;
++	case SND_SOC_DAIFMT_LEFT_J:
++		left_l = false;
++		serial = FIELD_PREP(AIF_SERIAL_RX_DLY, 1);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/* The controller changes its outputs at the rising edge of its clock */
++	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
++	case SND_SOC_DAIFMT_NB_NF:
++		invert_bck = true;
++		break;
++	case SND_SOC_DAIFMT_NB_IF:
++		invert_bck = true;
++		left_l = !left_l;
++		break;
++	case SND_SOC_DAIFMT_IB_NF:
++		invert_bck = false;
++		break;
++	case SND_SOC_DAIFMT_IB_IF:
++		invert_bck = false;
++		left_l = !left_l;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/* The ratio in steps of 2, from 32 on */
++	serial |= AIF_SERIAL_MASTER | (left_l ? AIF_SERIAL_LEFT_L : 0) |
++		  FIELD_PREP(AIF_SERIAL_BCK_LRCK, RDA_I2S_BCK_LRCK / 2 - 16);
++	regmap_update_bits(i2s->aif, AIF_SERIAL,
++			   AIF_SERIAL_MASTER | AIF_SERIAL_LEFT_L |
++			   AIF_SERIAL_RX_DLY | AIF_SERIAL_TX_DLY |
++			   AIF_SERIAL_BCK_LRCK, serial);
++	regmap_update_bits(i2s->aif, AIF_BCK, AIF_BCK_INVERT,
++			   invert_bck ? AIF_BCK_INVERT : 0);
++
++	return 0;
++}
++
++static int rda_i2s_hw_params(struct snd_pcm_substream *substream,
++			     struct snd_pcm_hw_params *params,
++			     struct snd_soc_dai *dai)
++{
++	struct rda_i2s *i2s = snd_soc_dai_get_drvdata(dai);
++	unsigned int bck = params_rate(params) * RDA_I2S_BCK_LRCK;
++	unsigned long pll = clk_get_rate(i2s->pll);
++	bool mono = params_channels(params) == 1;
++
++	if (pll % bck || pll / bck < 2) {
++		dev_err(dai->dev, "no divider for %u Hz\n", params_rate(params));
++		return -EINVAL;
++	}
++
++	regmap_update_bits(i2s->aif, AIF_BCK, AIF_BCK_DIVIDER,
++			   FIELD_PREP(AIF_BCK_DIVIDER, pll / bck - 2));
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		regmap_update_bits(i2s->aif, AIF_SERIAL, AIF_SERIAL_TX_MODE,
++				   FIELD_PREP(AIF_SERIAL_TX_MODE, mono ?
++					      AIF_SERIAL_TX_MODE_MONO_BOTH :
++					      AIF_SERIAL_TX_MODE_STEREO));
++	else
++		regmap_update_bits(i2s->aif, AIF_SERIAL, AIF_SERIAL_RX_MODE_MONO,
++				   mono ? AIF_SERIAL_RX_MODE_MONO : 0);
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops rda_i2s_dai_ops = {
++	.set_fmt = rda_i2s_set_fmt,
++	.hw_params = rda_i2s_hw_params,
++};
++
++/* 24.576 MHz divided by 64 and a whole number. ALSA converts other rates. */
++#define RDA_I2S_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_12000 | \
++			 SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_24000 | \
++			 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 | \
++			 SNDRV_PCM_RATE_96000)
++
++static struct snd_soc_dai_driver rda_i2s_dai = {
++	.name = "rda-i2s",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = RDA_I2S_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.capture = {
++		.stream_name = "Capture",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = RDA_I2S_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.ops = &rda_i2s_dai_ops,
++	.symmetric_rate = 1,
++};
++
++static const struct regmap_config rda_i2s_regmap_config = {
++	.reg_bits = 32,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = AIF_TX_STB,
++	.fast_io = true,
++};
++
++static int rda_i2s_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rda_i2s *i2s;
++	void __iomem *base;
++	int stream, ret;
++
++	i2s = devm_kzalloc(dev, sizeof(*i2s), GFP_KERNEL);
++	if (!i2s)
++		return -ENOMEM;
++
++	spin_lock_init(&i2s->lock);
++	platform_set_drvdata(pdev, i2s);
++
++	base = devm_platform_ioremap_resource_byname(pdev, "aif");
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	i2s->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
++	if (IS_ERR(i2s->dma))
++		return PTR_ERR(i2s->dma);
++
++	i2s->aif = devm_regmap_init_mmio(dev, base, &rda_i2s_regmap_config);
++	if (IS_ERR(i2s->aif))
++		return PTR_ERR(i2s->aif);
++
++	i2s->pll = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(i2s->pll))
++		return dev_err_probe(dev, PTR_ERR(i2s->pll), "no clock\n");
++
++	/* No reset here: it hangs the whole SoC. Stop what may still run. */
++	for_each_pcm_streams(stream) {
++		rda_i2s_dma_write(i2s, stream, DMA_CONTROL, DMA_CONTROL_DISABLE);
++		rda_i2s_dma_write(i2s, stream, DMA_INT_MASK, 0);
++		rda_i2s_dma_write(i2s, stream, DMA_INT_CLEAR, DMA_INT_ALL);
++	}
++
++	/* Pins instead of the parallel interface to the codec of the modem */
++	regmap_write(i2s->aif, AIF_CTRL, AIF_CTRL_TX_OFF |
++		     AIF_CTRL_PARALLEL_OUT_CLR | AIF_CTRL_PARALLEL_IN_CLR);
++	regmap_write(i2s->aif, AIF_BCK, AIF_BCK_SEL_PLL | AIF_BCK_PLL_CODEC);
++	regmap_write(i2s->aif, AIF_TX_STB, 0);
++
++	ret = platform_get_irq_byname(pdev, "tx");
++	if (ret < 0)
++		return ret;
++	i2s->irq[SNDRV_PCM_STREAM_PLAYBACK] = ret;
++	ret = devm_request_irq(dev, ret, rda_i2s_tx_irq, 0, "i2s-tx", i2s);
++	if (ret)
++		return ret;
++
++	ret = platform_get_irq_byname(pdev, "rx");
++	if (ret < 0)
++		return ret;
++	i2s->irq[SNDRV_PCM_STREAM_CAPTURE] = ret;
++	ret = devm_request_irq(dev, ret, rda_i2s_rx_irq, 0, "i2s-rx", i2s);
++	if (ret)
++		return ret;
++
++	return devm_snd_soc_register_component(dev, &rda_i2s_component,
++					       &rda_i2s_dai, 1);
++}
++
++static const struct of_device_id rda_i2s_of_match[] = {
++	{ .compatible = "rda,8810pl-i2s" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_i2s_of_match);
++
++static struct platform_driver rda_i2s_driver = {
++	.probe = rda_i2s_probe,
++	.driver = {
++		.name = "rda8810-i2s",
++		.of_match_table = rda_i2s_of_match,
++	},
++};
++module_platform_driver(rda_i2s_driver);
++
++MODULE_DESCRIPTION("RDA8810PL I2S controller");
++MODULE_LICENSE("GPL");

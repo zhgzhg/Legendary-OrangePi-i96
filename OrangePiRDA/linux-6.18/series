@@ -89,3 +89,5 @@ i96-0045-usb-musb-rda-let-the-hub-driver-switch-the-port-off-and-on.patch
 i96-0046-wifi-ath9k-htc-accept-the-bulk-register-endpoint-at-full-speed.patch
 i96-0047-wifi-rtw88-usb-write-the-RTL8812A-s-beacon-by-registers-at-full-speed.patch
 i96-0048-usb-musb-rda-restart-the-port-after-babble.patch
+i96-0049-ASoC-rda-add-an-I2S-driver-for-the-RDA8810PL.patch
+i96-0050-ARM-dts-rda8810pl-add-the-I2S-controller.patch
