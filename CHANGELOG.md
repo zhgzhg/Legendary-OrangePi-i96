@@ -31,6 +31,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Debian 13: the Python library OPi.GPIO, from [Farnsworth9qc/OPi.GPIO](https://github.com/Farnsworth9qc/OPi.GPIO), and access to the GPIO pins for users in the group `gpio`.
 - Linux 6.18: the three green LEDs as `green:led2`, `green:led3` and `green:led5`, and the general purpose outputs.
 - Documentation: a [diagram of the 40-pin header](README.md#40-pin-header) with all pin numbers, the voltage (2.8 V), the pins that need care and the numbers of the LEDs, and a warning about the wrong pinout picture on orangepi.org.
+- Documentation: where the [bootloader](OrangePiRDA/linux-6.18/README.md#bootloader) sits on the SD card, what happens at a start, and why it stays at U-Boot 2012.04.
 - Documentation: how the crystal, WiFi, Bluetooth, USB, I2S, swap and the SD card were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
 - Tools: `clock_ppm.py`, `radio_watch.py`, `bt_speed.py`, `bt_split.py` and `sd_writes.py` for these measurements, and `regdump.py`, which prints hardware registers.
 - Tools: two skills for AI coding agents such as Claude Code, in [`.claude/skills`](.claude/skills). `i96-serial-console` runs commands, copies files and starts test kernels over the serial console, and corrects the characters that the console loses. `i96-test-kernel` installs a kernel over the network and checks it. Their scripts also work without an agent.

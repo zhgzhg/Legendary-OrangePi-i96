@@ -39,7 +39,7 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
   - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
-- `boot/boot.cmd`: the script for the vendor's U-Boot
+- `boot/boot.cmd`: the script for the vendor's U-Boot, see [Bootloader](#bootloader)
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
 - `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, I2S, swap and SD card were measured, with the tools for it
@@ -391,6 +391,33 @@ The first start creates `/swapfile` with a quarter of the free space, 512 MB at 
     sudo docker run --rm busybox uname -m
 
 Docker needs no other settings. Limits for memory and CPU work, but a container cannot be tied to certain CPUs (`--cpuset-cpus`), because the board has only one. It needs patience: on the tested board the installation took 10 minutes, and starting a container 35 to 75 seconds. Programs waited for the SD card about two thirds of that time, because [this card is slow with small writes](tools/MEASURING.md#sd-card).
+
+### Bootloader
+
+The bootloader is U-Boot 2012.04 from the manufacturer, the same as with the 3.10 kernel. It is not a file: it sits on the SD card in the space before the first partition. A sector has 512 bytes.
+
+    Byte        Sector
+    0x000000         0  +----------------------------------------------+
+                        | partition table                              |
+    0x020000       256  +----------------------------------------------+
+                        | first stage (SPL), 48 KB at most:            |
+                        | sets up the clocks and the RAM               |
+    0x032000       400  +----------------------------------------------+
+                        | U-Boot, 442 KB                               |
+    0x200000      4096  +----------------------------------------------+
+                        | partition 1, /media/boot, 50 MB:             |
+                        | boot.scr, modem.bin, zImage-6.18             |
+    0x3400000   106496  +----------------------------------------------+
+                        | partition 2: Debian, the rest of the card    |
+                        +----------------------------------------------+
+
+At a start, a program inside the chip reads the first stage from the card, and the first stage starts U-Boot. U-Boot runs `boot.scr`, which loads the modem firmware (`modem.bin`) and then the kernel (`zImage-6.18`). The image builder copies both stages and the modem firmware from `BASE.img`. Nothing of this is stored on the board itself, so a card with a damaged bootloader only has to be written again.
+
+A newer U-Boot is possible, but it was not tried and would bring little:
+
+- The official U-Boot does not support the RDA8810PL (checked up to 2027.01-rc5).
+- [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96) has a port of U-Boot 2024.01. It still needs the manufacturer's first stage, and it does not load the modem firmware, without which the USB port has no power.
+- U-Boot takes 3.4 of the 33 seconds of a restart. About 2 of them load the modem firmware and the kernel, and 1 second is the wait for a key.
 
 ### The 3.10 kernel
 
