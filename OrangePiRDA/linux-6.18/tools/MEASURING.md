@@ -1,6 +1,6 @@
-# How the clock, WiFi, Bluetooth, USB, I2S, swap and SD card were measured
+# How the clock, WiFi, Bluetooth, USB, I2S, the camera port, swap and SD card were measured
 
-These tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
+Apart from `camera-test/`, these tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
 
 | Tool | Measures |
 |---|---|
@@ -9,6 +9,7 @@ These tools need nothing but the Debian 13 image. Copy them to the board and run
 | `bt_speed.py` | how fast and how evenly Bluetooth sends |
 | `bt_split.py` | shows and changes how WiFi and Bluetooth share the radio |
 | `sd_writes.py` | how long the SD card needs for small writes |
+| `camera-test/` | tests the camera drivers without a camera |
 
 ## The crystal
 
@@ -204,6 +205,32 @@ So the driver now sends empty writes, still refuses empty reads, and does not wa
 
 A wire on the wrong pin was found without touching the board: software I2C on every pair of free pins, which only ever pulls the pins low, showed on which two pins the display was.
 
+## The camera port
+
+There was no camera, so the board played one. Its camera pins can be GPIOs while the camera port still sees their levels. One program (`camtest play`) moves VSYNC, HREF, the pixel clock and the eight data pins like a sensor, and another one (`camtest cap`) records from `/dev/video0` and compares every byte. The two sensors are software as well: `fakecam.c` is an I2C bus with a GC2035 and an OV2640 that only answer with the right clock and the right levels at RESET and PWDN.
+
+**Do not run this with a camera connected.** Both would drive the same pins. Build the tools on a PC with the kernel tree that `build-kernel.sh` leaves in its `WORK_DIR`, copy the folder to the board, and install `v4l-utils` there:
+
+    make KERNEL=~/i96-build/linux-6.18.71 ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-
+    sudo ./camera-test.sh
+
+It runs 50 tests in about a minute, and all of them passed:
+
+- All orders of Y, U and V, RGB565 and grey, with normal and with inverted signals, from 100x75 to 1600x1200, without a wrong byte.
+- Pictures that are empty, too short or too long, a cable that is pulled out, a program that is too slow, and interrupts that come after the next picture has begun. A damaged picture was always marked as one, and the next one was right.
+- Both sensor drivers, `v4l2-compliance`, and overlays that are unloaded during a recording.
+
+The GC2035 driver writes the same values as the manufacturer's: all 265 registers were compared for each of the four sizes. The clock for the sensor was right at 13 rates from 1.6 to 50 MHz, measured by reading its pin 16384 times at known moments.
+
+**This does not replace a camera.** The program sends about 3 MB/s, a GC2035 up to 58 (15 pictures of 1600x1200 per second). Nobody knows yet whether the port keeps up with that while the board is busy, or whether the values for the sensor give good pictures.
+
+What the hardware does, as far as it was not clear from the manufacturer's source:
+
+- **Its pins have a supply of their own, V_CAM.** An early test seemed to show that they work without it. RESET was an input then, and its pull-up resistor to 2.8 V fed all the pins. With RESET low, as a driver holds it, none of them worked.
+- **The FIFO keeps what is left of a damaged picture** and puts it in front of the next one, whose byte counter then looks right. So the driver clears the FIFO after each picture, and a picture is only good if the FIFO is empty at its end.
+- **VSYNC is only seen while the pixel clock runs.** When the clock starts, the old level can look like an empty picture.
+- Data is taken over when the pixel clock rises. Bit 28 of the register at 0x28 changes that to the falling edge.
+
 ## Swap
 
 A small C program filled its memory with pages copied from other running programs, so that they compressed like real ones. Then it read and changed one page after the other, 95 % of them in a "hot" part. It counted how many pages it got through in a second, and `/proc/vmstat` and `/sys/block/mmcblk0/stat` told what went to the card.
@@ -252,3 +279,4 @@ Nearly every write takes 50 or 100 ms longer than its data needs. The pause come
 - **A distant server.** Over one WiFi network, a server on another continent sent less than 10 kB/s even without Bluetooth. Check each server without Bluetooth first.
 - **Downloads of a few seconds.** Much of that time is the slow start of the connection. Read the interface's counters over a longer time instead, as `radio_watch.py` does.
 - **Switching the chip off while a device is connected.** Some devices then end the next connection after about 20 seconds. Disconnect first.
+- **A log file on the SD card.** A test sometimes reported that no picture arrived. The program that sends the pictures had started up to 16 seconds late, because its output went to a file on the slow SD card. Write such files to `/run`, which is in RAM.

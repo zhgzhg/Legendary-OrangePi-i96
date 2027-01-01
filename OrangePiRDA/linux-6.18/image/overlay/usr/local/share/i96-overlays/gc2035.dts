@@ -1,0 +1,54 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * A camera with a GC2035 (2 megapixels) on the camera connector J14, which
+ * becomes /dev/video0. Read the section "Camera" of the README before you
+ * connect one: many modules have their contacts in the opposite order.
+ *
+ * Nobody has tried this with a real camera yet. The camera that was sold for
+ * the board seems to have this sensor.
+ */
+&camera {
+	status = "okay";
+
+	port {
+		camera_in: endpoint {
+			remote-endpoint = <&gc2035_out>;
+			bus-width = <8>;
+			/* VSYNC and HREF are high during the picture */
+			vsync-active = <1>;
+			hsync-active = <1>;
+			/* The data is valid when the pixel clock rises */
+			pclk-sample = <1>;
+		};
+	};
+};
+
+&i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	gc2035: camera@3c {
+		compatible = "galaxycore,gc2035";
+		reg = <0x3c>;
+		clocks = <&camera>;
+		/* GPIO_B10 and B11: 1 is "active low", 0 is "active high" */
+		reset-gpios = <&gpiob 10 1>;
+		powerdown-gpios = <&gpiob 11 0>;
+		avdd-supply = <&v_lcd>;
+		/* 1.8 V on contact 10, only while the camera is in use */
+		dvdd-supply = <&v_cam>;
+		iovdd-supply = <&v_lcd>;
+
+		port {
+			gc2035_out: endpoint {
+				remote-endpoint = <&camera_in>;
+				bus-width = <8>;
+				vsync-active = <1>;
+				hsync-active = <1>;
+				pclk-sample = <1>;
+			};
+		};
+	};
+};

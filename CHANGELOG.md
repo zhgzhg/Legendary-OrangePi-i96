@@ -22,6 +22,7 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Linux 6.18: GPIO on the 40-pin header. The pins switch to GPIO when a program asks for them, except for those that SPI, I2C or a serial port uses. They are called `PIN_3` to `PIN_34`, and the numbers in `/sys/class/gpio` are those of the 3.10 kernel.
 - Linux 6.18: the two I2C ports of the 40-pin header, as `/dev/i2c-1` (pins 15 and 17) and `/dev/i2c-2` (pins 19 and 21). Both tested with an SSD1306 display.
 - Linux 6.18: sound over I2S on the 40-pin header (pins 16, 18, 20 and 22), for a DAC, an amplifier or a microphone, with an example overlay. Rates from 8 to 96 kHz with 16 bits, playing and recording at the same time. Tested with a microphone and with a MAX98357A amplifier. The [README](OrangePiRDA/linux-6.18/README.md#sound-over-i2s) shows the wiring.
+- Linux 6.18: drivers for the camera connector (J14) and for cameras with a GC2035, with example overlays for the GC2035 and the OV2640. They replace the manufacturer's drivers for 3.10, which use an interface that Linux no longer has. No camera was at hand, so they were only tested with pictures that a program made on the pins of the processor. The [README](OrangePiRDA/linux-6.18/README.md#camera) tells what to check before you connect one.
 - Linux 6.18: device tree overlays, which describe a chip on the 40-pin header without building the kernel again. The command `i96-overlay` loads and unloads them, and those in `/etc/i96-overlays` are loaded at each start.
 - Linux 6.18: CAN, with drivers for the MCP2515, MCP2518FD and USB adapters (`gs_usb`, `slcan`), and an example overlay for a module with an MCP2515. Only tested without a module so far.
 - Linux 6.18: the kernel options that Docker needs, except `CPUSETS`, which needs more than one CPU. Docker 26 from Debian 13 runs containers with networking, published ports and limits for memory and CPU.
@@ -32,8 +33,9 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Linux 6.18: the three green LEDs as `green:led2`, `green:led3` and `green:led5`, and the general purpose outputs.
 - Documentation: a [diagram of the 40-pin header](README.md#40-pin-header) with all pin numbers, the voltage (2.8 V), the pins that need care and the numbers of the LEDs, and a warning about the wrong pinout picture on orangepi.org.
 - Documentation: where the [bootloader](OrangePiRDA/linux-6.18/README.md#bootloader) sits on the SD card, what happens at a start, and why it stays at U-Boot 2012.04.
-- Documentation: how the crystal, WiFi, Bluetooth, USB, I2S, swap and the SD card were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
+- Documentation: how the crystal, WiFi, Bluetooth, USB, I2S, the camera port, swap and the SD card were [measured](OrangePiRDA/linux-6.18/tools/MEASURING.md), with the results.
 - Tools: `clock_ppm.py`, `radio_watch.py`, `bt_speed.py`, `bt_split.py` and `sd_writes.py` for these measurements, and `regdump.py`, which prints hardware registers.
+- Tools: `camera-test`, which tests the camera drivers without a camera: the board sends pictures on its own camera pins and checks what arrives.
 - Tools: two skills for AI coding agents such as Claude Code, in [`.claude/skills`](.claude/skills). `i96-serial-console` runs commands, copies files and starts test kernels over the serial console, and corrects the characters that the console loses. `i96-test-kernel` installs a kernel over the network and checks it. Their scripts also work without an agent.
 - This changelog.
 

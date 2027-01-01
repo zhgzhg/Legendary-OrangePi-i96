@@ -1,0 +1,900 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 10:45:38 +0200
+Subject: [PATCH] media: i2c: add a driver for the GalaxyCore GC2035
+
+An image sensor with 2 megapixels. The camera that was sold for the Orange
+Pi i96 seems to have it. The register values are from the driver of RDA
+Microelectronics for Linux 3.10.
+
+There was no sensor to test it with, only a program that took its place on
+the I2C bus.
+---
+ drivers/media/i2c/Kconfig  |  10 +
+ drivers/media/i2c/Makefile |   1 +
+ drivers/media/i2c/gc2035.c | 844 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 855 insertions(+)
+ create mode 100644 drivers/media/i2c/gc2035.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index cdd7ba5..9c84321 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -100,6 +100,16 @@ config VIDEO_GC08A3
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called gc08a3.
+ 
++config VIDEO_GC2035
++	tristate "GalaxyCore GC2035 sensor support"
++	select REGMAP_I2C
++	help
++	  This is a V4L2 sensor driver for the GalaxyCore GC2035 2 Mpixel
++	  camera with a parallel interface.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called gc2035.
++
+ config VIDEO_GC2145
+ 	select V4L2_CCI_I2C
+ 	tristate "GalaxyCore GC2145 sensor support"
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 57cdd8d..7f48fb0 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -41,6 +41,7 @@ obj-$(CONFIG_VIDEO_GC0308) += gc0308.o
+ obj-$(CONFIG_VIDEO_GC0310) += gc0310.o
+ obj-$(CONFIG_VIDEO_GC05A2) += gc05a2.o
+ obj-$(CONFIG_VIDEO_GC08A3) += gc08a3.o
++obj-$(CONFIG_VIDEO_GC2035) += gc2035.o
+ obj-$(CONFIG_VIDEO_GC2145) += gc2145.o
+ obj-$(CONFIG_VIDEO_HI556) += hi556.o
+ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+diff --git a/drivers/media/i2c/gc2035.c b/drivers/media/i2c/gc2035.c
+new file mode 100644
+index 0000000..c7cd16d
+--- /dev/null
++++ b/drivers/media/i2c/gc2035.c
+@@ -0,0 +1,844 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * GalaxyCore GC2035, an image sensor with 2 megapixels (1600x1200)
++ *
++ * Uses the parallel output of the sensor, which can also have MIPI CSI-2.
++ *
++ * The register values come from the driver of RDA Microelectronics for
++ * Linux 3.10 (gc2035_config.h), Copyright (C) 2014 Rda electronics, Inc. The
++ * meaning of the registers is from GalaxyCore's data sheet V1.0. It calls many
++ * of them "reserved".
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++
++#include <media/v4l2-async.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-mediabus.h>
++#include <media/v4l2-subdev.h>
++
++#define GC2035_ID		0x2035
++
++/* On all pages */
++#define GC2035_ID_HIGH		0xf0
++#define GC2035_ID_LOW		0xf1
++#define GC2035_PAGE		0xfe
++
++/* Page 0. Some registers of the other pages have the same numbers. */
++#define GC2035_MIRROR_FLIP	0x17
++#define GC2035_MIRROR		BIT(0)
++#define GC2035_FLIP		BIT(1)
++#define GC2035_MIRROR_FLIP_REST	0x14
++#define GC2035_AAAA_ENABLE	0x82
++#define GC2035_SYNC_MODE	0x86
++#define GC2035_VSYNC_HIGH	BIT(0)	/* during the picture */
++#define GC2035_HSYNC_HIGH	BIT(1)	/* during the pixels */
++#define GC2035_PCLK_RISING	BIT(2)	/* data is valid at this edge */
++#define GC2035_OUT_HEIGHT	0x95
++#define GC2035_OUT_WIDTH	0x97
++#define GC2035_SUBSAMPLE	0x99
++#define GC2035_SUB_MODE		0x9a
++#define GC2035_SUB_ROW_N1	0x9b
++#define GC2035_SUB_COL_N1	0x9f
++#define GC2035_AWB_GAIN_R	0xb3
++#define GC2035_AWB_GAIN_G	0xb4
++#define GC2035_AWB_GAIN_B	0xb5
++
++/* Page 1 */
++#define GC2035_AEC_TARGET	0x13
++#define GC2035_AWB_TABLE_ENABLE	0x4f
++#define GC2035_AWB_TABLE_ADDR	0x4d
++#define GC2035_AWB_TABLE_DATA	0x4e
++
++struct gc2035_reg {
++	u8 reg;
++	u8 val;
++};
++
++struct gc2035_size {
++	u32 width;
++	u32 height;
++	u8 subsample;	/* one of so many rows and columns ... */
++	u8 mode;
++	u8 number;	/* ... or the two of them with these numbers */
++};
++
++struct gc2035 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *clk;
++	struct gpio_desc *reset;
++	struct gpio_desc *powerdown;
++	struct regulator_bulk_data supplies[3];
++	u32 bus_flags;
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *test_pattern;
++	struct {
++		struct v4l2_ctrl *hflip;
++		struct v4l2_ctrl *vflip;
++	};
++	bool streaming;		/* protected by the lock of the controls */
++};
++
++static const struct gc2035_size gc2035_sizes[] = {
++	{ 1600, 1200, 0x11, 0x06, 0x00 },
++	{ 640, 480, 0x55, 0x0f, 0x02 },
++	{ 320, 240, 0x55, 0x0f, 0x00 },
++	{ 160, 120, 0xaa, 0x0f, 0x00 },
++};
++
++static const struct gc2035_reg gc2035_init_1[] = {
++	{ 0xfe, 0x80 },
++	{ 0xfe, 0x80 },
++	{ 0xfe, 0x80 },
++	{ 0xfc, 0x06 }, { 0xf2, 0x00 }, { 0xf3, 0x00 }, { 0xf4, 0x00 },
++	{ 0xf5, 0x00 }, { 0xf9, 0xfe }, { 0xfa, 0x00 }, { 0xf6, 0x00 },
++	{ 0xf7, 0x15 }, { 0xf8, 0x85 },
++	{ 0xfe, 0x00 },
++	{ 0x82, 0x00 }, { 0xb3, 0x60 }, { 0xb4, 0x40 }, { 0xb5, 0x60 },
++	{ 0x03, 0x02 }, { 0x04, 0xdc },
++	/* Window for the automatic exposure */
++	{ 0xec, 0x06 }, { 0xed, 0x06 }, { 0xee, 0x62 }, { 0xef, 0x92 },
++	/* Analog part, window on the sensor */
++	{ 0x0a, 0x00 }, { 0x0c, 0x00 }, { 0x0d, 0x04 }, { 0x0e, 0xc0 },
++	{ 0x0f, 0x06 }, { 0x10, 0x58 }, { 0x17, 0x14 }, { 0x18, 0x0e },
++	{ 0x19, 0x0c }, { 0x1a, 0x01 }, { 0x1b, 0x8b }, { 0x1c, 0x05 },
++	{ 0x1e, 0x88 }, { 0x1f, 0x08 }, { 0x20, 0x05 }, { 0x21, 0x0f },
++	{ 0x22, 0xd0 }, { 0x23, 0xc3 }, { 0x24, 0x3f },
++	/* Automatic exposure */
++	{ 0xfe, 0x01 },
++	{ 0x11, 0x20 }, { 0x1f, 0xc0 }, { 0x20, 0x60 }, { 0x47, 0x30 },
++	{ 0x0b, 0x10 }, { 0x13, 0x75 },
++	{ 0xfe, 0x00 },
++	{ 0x05, 0x01 }, { 0x06, 0x27 }, { 0x07, 0x00 }, { 0x08, 0xa0 },
++	{ 0xfe, 0x01 },
++	{ 0x27, 0x00 }, { 0x28, 0xaa }, { 0x29, 0x05 }, { 0x2a, 0x50 },
++	{ 0x2b, 0x05 }, { 0x2c, 0x50 }, { 0x2d, 0x05 }, { 0x2e, 0x50 },
++	{ 0x2f, 0x05 }, { 0x30, 0x50 },
++	{ 0xfe, 0x00 },
++	{ 0xb6, 0x03 },
++	/* Black level, output format, polarity of the sync signals */
++	{ 0x3f, 0x00 }, { 0x40, 0x77 }, { 0x42, 0x7f }, { 0x43, 0x30 },
++	{ 0x5c, 0x08 }, { 0x5e, 0x20 }, { 0x5f, 0x20 }, { 0x60, 0x20 },
++	{ 0x61, 0x20 }, { 0x62, 0x20 }, { 0x63, 0x20 }, { 0x64, 0x20 },
++	{ 0x65, 0x20 }, { 0x80, 0xff }, { 0x81, 0x26 }, { 0x87, 0x90 },
++	{ 0x84, 0x02 }, { 0x86, 0x07 }, { 0x8b, 0xbc }, { 0xb0, 0x80 },
++	{ 0xc0, 0x40 },
++	/* Lens shading */
++	{ 0xfe, 0x01 },
++	{ 0xc2, 0x38 }, { 0xc3, 0x25 }, { 0xc4, 0x21 }, { 0xc8, 0x19 },
++	{ 0xc9, 0x12 }, { 0xca, 0x0e }, { 0xbc, 0x43 }, { 0xbd, 0x18 },
++	{ 0xbe, 0x1b }, { 0xb6, 0x40 }, { 0xb7, 0x2e }, { 0xb8, 0x26 },
++	{ 0xc5, 0x05 }, { 0xc6, 0x03 }, { 0xc7, 0x04 }, { 0xcb, 0x00 },
++	{ 0xcc, 0x00 }, { 0xcd, 0x00 }, { 0xbf, 0x14 }, { 0xc0, 0x22 },
++	{ 0xc1, 0x1b }, { 0xb9, 0x00 }, { 0xba, 0x05 }, { 0xbb, 0x05 },
++	{ 0xaa, 0x35 }, { 0xab, 0x33 }, { 0xac, 0x33 }, { 0xad, 0x25 },
++	{ 0xae, 0x22 }, { 0xaf, 0x27 }, { 0xb0, 0x1d }, { 0xb1, 0x20 },
++	{ 0xb2, 0x22 }, { 0xb3, 0x14 }, { 0xb4, 0x15 }, { 0xb5, 0x16 },
++	{ 0xd0, 0x00 }, { 0xd2, 0x07 }, { 0xd3, 0x08 }, { 0xd8, 0x00 },
++	{ 0xda, 0x13 }, { 0xdb, 0x17 }, { 0xdc, 0x00 }, { 0xde, 0x0a },
++	{ 0xdf, 0x08 }, { 0xd4, 0x00 }, { 0xd6, 0x00 }, { 0xd7, 0x0c },
++	{ 0xa4, 0x00 }, { 0xa5, 0x00 }, { 0xa6, 0x00 }, { 0xa7, 0x00 },
++	{ 0xa8, 0x00 }, { 0xa9, 0x00 }, { 0xa1, 0x80 }, { 0xa2, 0x80 },
++	/* Color correction */
++	{ 0xfe, 0x02 },
++	{ 0xc0, 0x01 }, { 0xc1, 0x40 }, { 0xc2, 0xfc }, { 0xc3, 0x05 },
++	{ 0xc4, 0xec }, { 0xc5, 0x42 }, { 0xc6, 0xf8 }, { 0xc7, 0x40 },
++	{ 0xc8, 0xf8 }, { 0xc9, 0x06 }, { 0xca, 0xfd }, { 0xcb, 0x3e },
++	{ 0xcc, 0xf3 }, { 0xcd, 0x36 }, { 0xce, 0xf6 }, { 0xcf, 0x04 },
++	{ 0xe3, 0x0c }, { 0xe4, 0x44 }, { 0xe5, 0xe5 },
++	{ 0xfe, 0x00 },
++	{ 0xfe, 0x01 },
++};
++
++/* Here, gc2035_clear_awb_table() fills the table with zeros */
++
++static const struct gc2035_reg gc2035_init_2[] = {
++	/* Values of the white balance table */
++	{ 0x4f, 0x00 }, { 0x4d, 0x30 }, { 0x4e, 0x00 }, { 0x4e, 0x80 },
++	{ 0x4e, 0x80 }, { 0x4e, 0x02 }, { 0x4e, 0x02 }, { 0x4d, 0x40 },
++	{ 0x4e, 0x00 }, { 0x4e, 0x80 }, { 0x4e, 0x80 }, { 0x4e, 0x02 },
++	{ 0x4e, 0x02 }, { 0x4e, 0x02 }, { 0x4d, 0x53 }, { 0x4e, 0x08 },
++	{ 0x4e, 0x04 }, { 0x4d, 0x62 }, { 0x4e, 0x10 }, { 0x4d, 0x72 },
++	{ 0x4e, 0x20 }, { 0x4f, 0x01 },
++	/* Automatic white balance */
++	{ 0x50, 0x88 }, { 0x52, 0x40 }, { 0x54, 0x60 }, { 0x56, 0x06 },
++	{ 0x57, 0x20 }, { 0x58, 0x01 }, { 0x5b, 0x02 }, { 0x61, 0xaa },
++	{ 0x62, 0xaa }, { 0x71, 0x00 }, { 0x74, 0x10 }, { 0x77, 0x08 },
++	{ 0x78, 0xfd }, { 0x86, 0x30 }, { 0x87, 0x00 }, { 0x88, 0x04 },
++	{ 0x8a, 0xc0 }, { 0x89, 0x75 }, { 0x84, 0x08 }, { 0x8b, 0x00 },
++	{ 0x8d, 0x70 }, { 0x8e, 0x70 }, { 0x8f, 0xf4 },
++	{ 0xfe, 0x00 },
++	{ 0x82, 0x02 },
++	/* Saturation, noise and edges in the dark */
++	{ 0xfe, 0x01 },
++	{ 0x21, 0xbf },
++	{ 0xfe, 0x02 },
++	{ 0xa4, 0x00 }, { 0xa5, 0x40 }, { 0xa2, 0xa0 }, { 0xa6, 0x80 },
++	{ 0xa7, 0x80 }, { 0xab, 0x31 }, { 0xa9, 0x6f }, { 0xb0, 0x99 },
++	{ 0xb1, 0x34 }, { 0xb3, 0x80 }, { 0xde, 0xb6 }, { 0x38, 0x0f },
++	{ 0x39, 0x60 },
++	{ 0xfe, 0x00 },
++	{ 0x81, 0x26 },
++	{ 0xfe, 0x02 },
++	{ 0x83, 0x00 }, { 0x84, 0x45 },
++	/* Saturation and contrast */
++	{ 0xd1, 0x38 }, { 0xd2, 0x38 }, { 0xd3, 0x40 }, { 0xd4, 0x80 },
++	{ 0xd5, 0x00 }, { 0xdc, 0x30 }, { 0xdd, 0xb8 },
++	{ 0xfe, 0x00 },
++	/* Noise */
++	{ 0xfe, 0x02 },
++	{ 0x88, 0x15 }, { 0x8c, 0xf6 }, { 0x89, 0x03 },
++	/* Edges */
++	{ 0x90, 0x6c }, { 0x97, 0x45 },
++	/* Gamma of the colors */
++	{ 0x15, 0x0a }, { 0x16, 0x12 }, { 0x17, 0x19 }, { 0x18, 0x1f },
++	{ 0x19, 0x2c }, { 0x1a, 0x38 }, { 0x1b, 0x42 }, { 0x1c, 0x4e },
++	{ 0x1d, 0x63 }, { 0x1e, 0x76 }, { 0x1f, 0x87 }, { 0x20, 0x96 },
++	{ 0x21, 0xa2 }, { 0x22, 0xb8 }, { 0x23, 0xca }, { 0x24, 0xd8 },
++	{ 0x25, 0xe3 }, { 0x26, 0xf0 }, { 0x27, 0xf8 }, { 0x28, 0xfd },
++	{ 0x29, 0xff },
++	/* Gamma of the brightness */
++	{ 0x2b, 0x00 }, { 0x2c, 0x04 }, { 0x2d, 0x09 }, { 0x2e, 0x18 },
++	{ 0x2f, 0x27 }, { 0x30, 0x37 }, { 0x31, 0x49 }, { 0x32, 0x5c },
++	{ 0x33, 0x7e }, { 0x34, 0xa0 }, { 0x35, 0xc0 }, { 0x36, 0xe0 },
++	{ 0x37, 0xff },
++	{ 0xfe, 0x00 },
++	{ 0x90, 0x01 }, { 0x95, 0x04 }, { 0x96, 0xb0 }, { 0x97, 0x06 },
++	{ 0x98, 0x40 },
++	/* Output buffer */
++	{ 0xfe, 0x03 },
++	{ 0x43, 0x06 }, { 0x42, 0x40 }, { 0x41, 0x02 }, { 0x40, 0x40 },
++	{ 0x17, 0x00 },
++};
++
++static const struct gc2035_reg gc2035_init_3[] = {
++	/* Enable the parallel output */
++	{ 0xfe, 0x00 },
++	{ 0x82, 0xfe }, { 0xf2, 0x70 }, { 0xf3, 0xff }, { 0xf4, 0x00 },
++	{ 0xf5, 0x30 },
++};
++
++static const struct gc2035_reg gc2035_test_pattern[] = {
++	{ 0xfe, 0x00 },
++	{ 0x18, 0x06 }, { 0x80, 0x08 }, { 0x81, 0x00 }, { 0x82, 0x00 },
++	{ 0xb6, 0x00 }, { 0xb3, 0x40 }, { 0xb4, 0x40 }, { 0xb5, 0x40 },
++	{ 0xfe, 0x02 },
++	{ 0xd0, 0x40 }, { 0xdd, 0x00 },
++	{ 0xfe, 0x00 },
++	{ 0x03, 0x00 }, { 0x04, 0x01 }, { 0xb1, 0x40 }, { 0xb2, 0x40 },
++	{ 0xfe, 0x01 },
++	{ 0x9e, 0xc0 }, { 0x9f, 0x40 },
++	{ 0xfe, 0x00 },
++	{ 0x8c, 0x01 },
++};
++
++/*
++ * The brightness that the automatic exposure aims at, and the distance from the
++ * middle one in 1/1000 EV
++ */
++static const u8 gc2035_exposure_target[] = {
++	0x50, 0x60, 0x70, 0x78, 0x80, 0x90, 0xa0
++};
++
++static const s64 gc2035_exposure_bias[] = {
++	-585, -322, -100, 0, 93, 263, 415
++};
++
++static const char * const gc2035_test_pattern_menu[] = {
++	"Disabled",
++	"Color Bars",
++};
++
++static const char * const gc2035_supply_names[] = {
++	"avdd",		/* 2.8 V, analog */
++	"dvdd",		/* 1.8 V, core */
++	"iovdd",	/* 1.7 V to 3.0 V, pins */
++};
++
++static const struct regmap_config gc2035_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
++};
++
++static struct gc2035 *to_gc2035(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct gc2035, sd);
++}
++
++static int gc2035_write(struct gc2035 *gc2035, const struct gc2035_reg *regs,
++			unsigned int num)
++{
++	int ret = 0;
++
++	while (num-- && !ret) {
++		ret = regmap_write(gc2035->regmap, regs->reg, regs->val);
++		regs++;
++	}
++
++	return ret;
++}
++
++/* ---- power ----------------------------------------------------------------- */
++
++static int gc2035_power_on(struct gc2035 *gc2035)
++{
++	int ret;
++
++	gpiod_set_value_cansleep(gc2035->powerdown, 1);
++	gpiod_set_value_cansleep(gc2035->reset, 1);
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(gc2035->supplies),
++				    gc2035->supplies);
++	if (ret)
++		return ret;
++
++	fsleep(1000);
++	ret = clk_prepare_enable(gc2035->clk);
++	if (ret) {
++		regulator_bulk_disable(ARRAY_SIZE(gc2035->supplies),
++				       gc2035->supplies);
++		return ret;
++	}
++
++	fsleep(1000);
++	gpiod_set_value_cansleep(gc2035->powerdown, 0);
++	fsleep(1000);
++	gpiod_set_value_cansleep(gc2035->reset, 0);
++	fsleep(10000);
++
++	return 0;
++}
++
++static void gc2035_power_off(struct gc2035 *gc2035)
++{
++	gpiod_set_value_cansleep(gc2035->powerdown, 1);
++	gpiod_set_value_cansleep(gc2035->reset, 1);
++	clk_disable_unprepare(gc2035->clk);
++	regulator_bulk_disable(ARRAY_SIZE(gc2035->supplies), gc2035->supplies);
++}
++
++static int gc2035_check_id(struct gc2035 *gc2035)
++{
++	unsigned int high, low;
++	int ret;
++
++	ret = regmap_read(gc2035->regmap, GC2035_ID_HIGH, &high);
++	if (!ret)
++		ret = regmap_read(gc2035->regmap, GC2035_ID_LOW, &low);
++	if (ret)
++		return dev_err_probe(gc2035->dev, ret, "no answer\n");
++
++	if ((high << 8 | low) != GC2035_ID)
++		return dev_err_probe(gc2035->dev, -ENODEV,
++				     "not a GC2035, its ID is %04x\n",
++				     high << 8 | low);
++
++	return 0;
++}
++
++/* ---- controls -------------------------------------------------------------- */
++
++static int gc2035_set_exposure(struct gc2035 *gc2035, unsigned int index)
++{
++	const struct gc2035_reg regs[] = {
++		{ GC2035_PAGE, 1 },
++		{ GC2035_AEC_TARGET, gc2035_exposure_target[index] },
++		{ GC2035_PAGE, 0 },
++	};
++
++	return gc2035_write(gc2035, regs, ARRAY_SIZE(regs));
++}
++
++static int gc2035_set_white_balance(struct gc2035 *gc2035, int preset)
++{
++	struct gc2035_reg regs[] = {
++		{ GC2035_AAAA_ENABLE, 0xfc },	/* not automatic */
++		{ GC2035_AWB_GAIN_R, 0x61 },
++		{ GC2035_AWB_GAIN_G, 0x40 },
++		{ GC2035_AWB_GAIN_B, 0x61 },
++	};
++
++	switch (preset) {
++	case V4L2_WHITE_BALANCE_AUTO:
++		regs[0].val = 0xfe;
++		break;
++	case V4L2_WHITE_BALANCE_INCANDESCENT:
++		regs[1].val = 0x50;
++		regs[3].val = 0xa8;
++		break;
++	case V4L2_WHITE_BALANCE_FLUORESCENT:
++		regs[1].val = 0x4e;
++		regs[3].val = 0x72;
++		break;
++	case V4L2_WHITE_BALANCE_DAYLIGHT:
++		regs[1].val = 0x70;
++		regs[3].val = 0x50;
++		break;
++	case V4L2_WHITE_BALANCE_CLOUDY:
++		regs[1].val = 0x58;
++		regs[3].val = 0x50;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return gc2035_write(gc2035, regs, ARRAY_SIZE(regs));
++}
++
++static int gc2035_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gc2035 *gc2035 =
++		container_of(ctrl->handler, struct gc2035, ctrls);
++
++	/* The sensor has no power. gc2035_start() sets all controls again. */
++	if (!gc2035->streaming)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_HFLIP:
++		return regmap_write(gc2035->regmap, GC2035_MIRROR_FLIP,
++				    GC2035_MIRROR_FLIP_REST |
++				    (gc2035->hflip->val ? GC2035_MIRROR : 0) |
++				    (gc2035->vflip->val ? GC2035_FLIP : 0));
++	case V4L2_CID_AUTO_EXPOSURE_BIAS:
++		return gc2035_set_exposure(gc2035, ctrl->val);
++	case V4L2_CID_AUTO_N_PRESET_WHITE_BALANCE:
++		return gc2035_set_white_balance(gc2035, ctrl->val);
++	case V4L2_CID_TEST_PATTERN:
++		if (!ctrl->val)
++			return 0;
++		return gc2035_write(gc2035, gc2035_test_pattern,
++				    ARRAY_SIZE(gc2035_test_pattern));
++	}
++
++	return -EINVAL;
++}
++
++static const struct v4l2_ctrl_ops gc2035_ctrl_ops = {
++	.s_ctrl = gc2035_s_ctrl,
++};
++
++static int gc2035_init_controls(struct gc2035 *gc2035)
++{
++	struct v4l2_ctrl_handler *ctrls = &gc2035->ctrls;
++	const struct v4l2_ctrl_ops *ops = &gc2035_ctrl_ops;
++	struct v4l2_fwnode_device_properties props;
++	int ret;
++
++	ret = v4l2_fwnode_device_parse(gc2035->dev, &props);
++	if (ret)
++		return ret;
++
++	v4l2_ctrl_handler_init(ctrls, 7);
++	gc2035->hflip = v4l2_ctrl_new_std(ctrls, ops, V4L2_CID_HFLIP,
++					  0, 1, 1, 0);
++	gc2035->vflip = v4l2_ctrl_new_std(ctrls, ops, V4L2_CID_VFLIP,
++					  0, 1, 1, 0);
++	v4l2_ctrl_new_int_menu(ctrls, ops, V4L2_CID_AUTO_EXPOSURE_BIAS,
++			       ARRAY_SIZE(gc2035_exposure_bias) - 1,
++			       ARRAY_SIZE(gc2035_exposure_bias) / 2,
++			       gc2035_exposure_bias);
++	v4l2_ctrl_new_std_menu(ctrls, ops, V4L2_CID_AUTO_N_PRESET_WHITE_BALANCE,
++			       V4L2_WHITE_BALANCE_CLOUDY,
++			       ~(BIT(V4L2_WHITE_BALANCE_AUTO) |
++				 BIT(V4L2_WHITE_BALANCE_INCANDESCENT) |
++				 BIT(V4L2_WHITE_BALANCE_FLUORESCENT) |
++				 BIT(V4L2_WHITE_BALANCE_DAYLIGHT) |
++				 BIT(V4L2_WHITE_BALANCE_CLOUDY)),
++			       V4L2_WHITE_BALANCE_AUTO);
++	/* The last one, because it switches off what the others set up */
++	gc2035->test_pattern = v4l2_ctrl_new_std_menu_items(ctrls, ops,
++					V4L2_CID_TEST_PATTERN,
++					ARRAY_SIZE(gc2035_test_pattern_menu) - 1,
++					0, 0, gc2035_test_pattern_menu);
++	v4l2_ctrl_new_fwnode_properties(ctrls, ops, &props);
++
++	if (ctrls->error) {
++		ret = ctrls->error;
++		v4l2_ctrl_handler_free(ctrls);
++		return ret;
++	}
++
++	v4l2_ctrl_cluster(2, &gc2035->hflip);
++	gc2035->sd.ctrl_handler = ctrls;
++
++	return 0;
++}
++
++/* ---- streaming ------------------------------------------------------------- */
++
++static int gc2035_clear_awb_table(struct gc2035 *gc2035)
++{
++	unsigned int addr, i;
++	int ret;
++
++	ret = regmap_write(gc2035->regmap, GC2035_AWB_TABLE_ENABLE, 0);
++
++	for (addr = 0; addr < 0xe0; addr += 16) {
++		if (!ret)
++			ret = regmap_write(gc2035->regmap,
++					   GC2035_AWB_TABLE_ADDR, addr);
++		for (i = 0; i < 16 && !ret; i++)
++			ret = regmap_write(gc2035->regmap,
++					   GC2035_AWB_TABLE_DATA, 0);
++	}
++
++	return ret ?: regmap_write(gc2035->regmap, GC2035_AWB_TABLE_ENABLE, 1);
++}
++
++static int gc2035_set_size(struct gc2035 *gc2035,
++			   const struct gc2035_size *size)
++{
++	const struct gc2035_reg regs[] = {
++		{ GC2035_PAGE, 0 },
++		{ 0xc8, 0x00 },
++		{ 0xfa, 0x00 },
++		{ GC2035_SUBSAMPLE, size->subsample },
++		{ GC2035_SUB_MODE, size->mode },
++		{ GC2035_SUB_ROW_N1, size->number },
++		{ GC2035_SUB_ROW_N1 + 1, 0x00 },
++		{ GC2035_SUB_ROW_N1 + 2, 0x00 },
++		{ GC2035_SUB_ROW_N1 + 3, 0x00 },
++		{ GC2035_SUB_COL_N1, size->number },
++		{ GC2035_SUB_COL_N1 + 1, 0x00 },
++		{ GC2035_SUB_COL_N1 + 2, 0x00 },
++		{ GC2035_SUB_COL_N1 + 3, 0x00 },
++		{ GC2035_OUT_HEIGHT, size->height >> 8 },
++		{ GC2035_OUT_HEIGHT + 1, size->height & 0xff },
++		{ GC2035_OUT_WIDTH, size->width >> 8 },
++		{ GC2035_OUT_WIDTH + 1, size->width & 0xff },
++	};
++
++	return gc2035_write(gc2035, regs, ARRAY_SIZE(regs));
++}
++
++static int gc2035_start(struct gc2035 *gc2035, const struct gc2035_size *size)
++{
++	u32 flags = gc2035->bus_flags;
++	u8 sync = 0;
++	int ret;
++
++	if (!(flags & V4L2_MBUS_VSYNC_ACTIVE_LOW))
++		sync |= GC2035_VSYNC_HIGH;
++	if (!(flags & V4L2_MBUS_HSYNC_ACTIVE_LOW))
++		sync |= GC2035_HSYNC_HIGH;
++	if (!(flags & V4L2_MBUS_PCLK_SAMPLE_FALLING))
++		sync |= GC2035_PCLK_RISING;
++
++	ret = gc2035_write(gc2035, gc2035_init_1, ARRAY_SIZE(gc2035_init_1));
++	if (!ret)
++		ret = gc2035_clear_awb_table(gc2035);
++	if (!ret)
++		ret = gc2035_write(gc2035, gc2035_init_2,
++				   ARRAY_SIZE(gc2035_init_2));
++	if (ret)
++		return ret;
++
++	msleep(100);
++
++	ret = gc2035_write(gc2035, gc2035_init_3, ARRAY_SIZE(gc2035_init_3));
++	if (!ret)
++		ret = gc2035_set_size(gc2035, size);
++	if (!ret)
++		ret = regmap_write(gc2035->regmap, GC2035_SYNC_MODE, sync);
++	if (ret)
++		return ret;
++
++	gc2035->streaming = true;
++	ret = __v4l2_ctrl_handler_setup(&gc2035->ctrls);
++	if (ret)
++		gc2035->streaming = false;
++
++	return ret;
++}
++
++static int gc2035_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct gc2035 *gc2035 = to_gc2035(sd);
++	const struct v4l2_mbus_framefmt *format;
++	const struct gc2035_size *size;
++	struct v4l2_subdev_state *state;
++	int ret = 0;
++
++	/* This is also the lock of the controls */
++	state = v4l2_subdev_lock_and_get_active_state(sd);
++
++	if (enable) {
++		format = v4l2_subdev_state_get_format(state, 0);
++		size = v4l2_find_nearest_size(gc2035_sizes,
++					      ARRAY_SIZE(gc2035_sizes),
++					      width, height,
++					      format->width, format->height);
++
++		ret = gc2035_power_on(gc2035);
++		if (ret)
++			goto unlock;
++
++		ret = gc2035_start(gc2035, size);
++		if (ret) {
++			dev_err(gc2035->dev, "cannot start: %d\n", ret);
++			gc2035_power_off(gc2035);
++			goto unlock;
++		}
++	} else {
++		gc2035->streaming = false;
++		gc2035_power_off(gc2035);
++	}
++
++	/* To leave it, the sensor would have to start again */
++	__v4l2_ctrl_grab(gc2035->test_pattern, enable);
++
++unlock:
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++}
++
++/* ---- formats --------------------------------------------------------------- */
++
++static int gc2035_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_YUYV8_2X8;
++
++	return 0;
++}
++
++static int gc2035_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index >= ARRAY_SIZE(gc2035_sizes) ||
++	    fse->code != MEDIA_BUS_FMT_YUYV8_2X8)
++		return -EINVAL;
++
++	fse->min_width = gc2035_sizes[fse->index].width;
++	fse->max_width = fse->min_width;
++	fse->min_height = gc2035_sizes[fse->index].height;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++static int gc2035_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	const struct gc2035_size *size =
++		v4l2_find_nearest_size(gc2035_sizes, ARRAY_SIZE(gc2035_sizes),
++				       width, height,
++				       fmt->format.width, fmt->format.height);
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && to_gc2035(sd)->streaming)
++		return -EBUSY;
++
++	fmt->format = (struct v4l2_mbus_framefmt) {
++		.width = size->width,
++		.height = size->height,
++		.code = MEDIA_BUS_FMT_YUYV8_2X8,
++		.field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_SRGB,
++	};
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	return 0;
++}
++
++static int gc2035_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++		.format.width = 640,
++		.format.height = 480,
++	};
++
++	return gc2035_set_fmt(sd, state, &fmt);
++}
++
++static const struct v4l2_subdev_core_ops gc2035_core_ops = {
++	.log_status = v4l2_ctrl_subdev_log_status,
++	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
++	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
++};
++
++static const struct v4l2_subdev_video_ops gc2035_video_ops = {
++	.s_stream = gc2035_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops gc2035_pad_ops = {
++	.enum_mbus_code = gc2035_enum_mbus_code,
++	.enum_frame_size = gc2035_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = gc2035_set_fmt,
++};
++
++static const struct v4l2_subdev_ops gc2035_subdev_ops = {
++	.core = &gc2035_core_ops,
++	.video = &gc2035_video_ops,
++	.pad = &gc2035_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops gc2035_internal_ops = {
++	.init_state = gc2035_init_state,
++};
++
++static const struct media_entity_operations gc2035_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++/* ---- probe ----------------------------------------------------------------- */
++
++static int gc2035_parse_endpoint(struct gc2035 *gc2035)
++{
++	struct v4l2_fwnode_endpoint bus = { .bus_type = V4L2_MBUS_PARALLEL };
++	struct fwnode_handle *ep;
++	int ret;
++
++	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(gc2035->dev), 0, 0, 0);
++	if (!ep)
++		return dev_err_probe(gc2035->dev, -EINVAL,
++				     "no endpoint in the device tree\n");
++
++	ret = v4l2_fwnode_endpoint_parse(ep, &bus);
++	fwnode_handle_put(ep);
++	gc2035->bus_flags = bus.bus.parallel.flags;
++
++	return ret;
++}
++
++static int gc2035_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gc2035 *gc2035;
++	unsigned int i;
++	int ret;
++
++	gc2035 = devm_kzalloc(dev, sizeof(*gc2035), GFP_KERNEL);
++	if (!gc2035)
++		return -ENOMEM;
++
++	gc2035->dev = dev;
++
++	ret = gc2035_parse_endpoint(gc2035);
++	if (ret)
++		return ret;
++
++	gc2035->regmap = devm_regmap_init_i2c(client, &gc2035_regmap_config);
++	if (IS_ERR(gc2035->regmap))
++		return PTR_ERR(gc2035->regmap);
++
++	gc2035->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(gc2035->clk))
++		return dev_err_probe(dev, PTR_ERR(gc2035->clk), "no clock\n");
++
++	gc2035->powerdown = devm_gpiod_get_optional(dev, "powerdown",
++						    GPIOD_OUT_HIGH);
++	if (IS_ERR(gc2035->powerdown))
++		return dev_err_probe(dev, PTR_ERR(gc2035->powerdown),
++				     "no powerdown GPIO\n");
++
++	gc2035->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(gc2035->reset))
++		return dev_err_probe(dev, PTR_ERR(gc2035->reset),
++				     "no reset GPIO\n");
++
++	for (i = 0; i < ARRAY_SIZE(gc2035->supplies); i++)
++		gc2035->supplies[i].supply = gc2035_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(gc2035->supplies),
++				      gc2035->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "no supplies\n");
++
++	ret = gc2035_power_on(gc2035);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot switch it on\n");
++	ret = gc2035_check_id(gc2035);
++	gc2035_power_off(gc2035);
++	if (ret)
++		return ret;
++
++	v4l2_i2c_subdev_init(&gc2035->sd, client, &gc2035_subdev_ops);
++	gc2035->sd.internal_ops = &gc2035_internal_ops;
++	gc2035->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE |
++			    V4L2_SUBDEV_FL_HAS_EVENTS;
++	gc2035->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	gc2035->sd.entity.ops = &gc2035_entity_ops;
++
++	ret = gc2035_init_controls(gc2035);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot create the controls\n");
++	gc2035->sd.state_lock = gc2035->ctrls.lock;
++
++	gc2035->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&gc2035->sd.entity, 1, &gc2035->pad);
++	if (ret)
++		goto err_controls;
++
++	ret = v4l2_subdev_init_finalize(&gc2035->sd);
++	if (ret)
++		goto err_entity;
++
++	ret = v4l2_async_register_subdev(&gc2035->sd);
++	if (ret)
++		goto err_subdev;
++
++	return 0;
++
++err_subdev:
++	v4l2_subdev_cleanup(&gc2035->sd);
++err_entity:
++	media_entity_cleanup(&gc2035->sd.entity);
++err_controls:
++	v4l2_ctrl_handler_free(&gc2035->ctrls);
++	return ret;
++}
++
++static void gc2035_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct gc2035 *gc2035 = to_gc2035(sd);
++
++	/* The receiver stops the sensor if needed */
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&gc2035->ctrls);
++}
++
++static const struct of_device_id gc2035_of_match[] = {
++	{ .compatible = "galaxycore,gc2035" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gc2035_of_match);
++
++static struct i2c_driver gc2035_driver = {
++	.driver = {
++		.name = "gc2035",
++		.of_match_table = gc2035_of_match,
++	},
++	.probe = gc2035_probe,
++	.remove = gc2035_remove,
++};
++module_i2c_driver(gc2035_driver);
++
++MODULE_DESCRIPTION("GalaxyCore GC2035 image sensor");
++MODULE_LICENSE("GPL");

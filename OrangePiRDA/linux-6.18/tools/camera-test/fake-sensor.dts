@@ -1,0 +1,46 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * For camera-test.sh: a sensor that exists only as software. The pins of the
+ * camera port are GPIOs here, and the port still sees their levels.
+ */
+&pinmux_b {
+	fake_pins: fake-pins {
+		pinctrl-single,bits = <0x0 0xffe000 0xfff000>;
+	};
+};
+
+&camera {
+	pinctrl-0 = <&fake_pins>;
+	status = "okay";
+
+	port {
+		camera_in: endpoint {
+			remote-endpoint = <&any_out>;
+			bus-width = <8>;
+			vsync-active = <1>;
+			hsync-active = <1>;
+			pclk-sample = <1>;
+		};
+	};
+};
+
+&{/} {
+	fakebus {
+		compatible = "i96-test,camera-bus";
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
+	fakesensor {
+		compatible = "i96-test,sensor";
+		clocks = <&camera>;
+
+		port {
+			any_out: endpoint {
+				remote-endpoint = <&camera_in>;
+			};
+		};
+	};
+};

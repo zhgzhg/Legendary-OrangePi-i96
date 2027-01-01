@@ -1,0 +1,1333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 10:45:38 +0200
+Subject: [PATCH] media: rda: add a driver for the camera port of the RDA8810PL
+
+It replaces the driver of RDA Microelectronics for Linux 3.10, which uses
+the soc_camera interface, which Linux no longer has. Registers and
+clock settings are from there. The rest is new, because the old driver had
+faults that measurements on the hardware explain:
+
+- It handed out damaged pictures as good ones. Now they are marked as
+  errors.
+- After a picture with a wrong number of bytes, all later ones were shifted,
+  because the rest stayed in the FIFO. Now the FIFO is cleared after each
+  picture.
+- Two of the four orders of Y, U and V had wrong values.
+- It asked every 5 ms whether the DMA engine had taken over the address of
+  a picture, to write the next one. This is not needed between two pictures.
+
+There was no camera to test it with. It was tested with pictures that a
+program made with the pins of the port as GPIOs.
+---
+ drivers/media/platform/Kconfig          |    1 +
+ drivers/media/platform/Makefile         |    1 +
+ drivers/media/platform/rda/Kconfig      |   20 +
+ drivers/media/platform/rda/Makefile     |    2 +
+ drivers/media/platform/rda/rda-camera.c | 1238 +++++++++++++++++++++++
+ 5 files changed, 1262 insertions(+)
+ create mode 100644 drivers/media/platform/rda/Kconfig
+ create mode 100644 drivers/media/platform/rda/Makefile
+ create mode 100644 drivers/media/platform/rda/rda-camera.c
+
+diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
+index 9287faa..7210128 100644
+--- a/drivers/media/platform/Kconfig
++++ b/drivers/media/platform/Kconfig
+@@ -80,6 +80,7 @@ source "drivers/media/platform/nvidia/Kconfig"
+ source "drivers/media/platform/nxp/Kconfig"
+ source "drivers/media/platform/qcom/Kconfig"
+ source "drivers/media/platform/raspberrypi/Kconfig"
++source "drivers/media/platform/rda/Kconfig"
+ source "drivers/media/platform/renesas/Kconfig"
+ source "drivers/media/platform/rockchip/Kconfig"
+ source "drivers/media/platform/samsung/Kconfig"
+diff --git a/drivers/media/platform/Makefile b/drivers/media/platform/Makefile
+index 6fd7db0..cbfe69a 100644
+--- a/drivers/media/platform/Makefile
++++ b/drivers/media/platform/Makefile
+@@ -23,6 +23,7 @@ obj-y += nvidia/
+ obj-y += nxp/
+ obj-y += qcom/
+ obj-y += raspberrypi/
++obj-y += rda/
+ obj-y += renesas/
+ obj-y += rockchip/
+ obj-y += samsung/
+diff --git a/drivers/media/platform/rda/Kconfig b/drivers/media/platform/rda/Kconfig
+new file mode 100644
+index 0000000..920a511
+--- /dev/null
++++ b/drivers/media/platform/rda/Kconfig
+@@ -0,0 +1,20 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++comment "RDA media platform drivers"
++
++config VIDEO_RDA_CAMERA
++	tristate "Camera port of the RDA8810PL"
++	depends on V4L_PLATFORM_DRIVERS
++	depends on VIDEO_DEV && OF && COMMON_CLK && HAS_DMA
++	depends on ARCH_RDA || COMPILE_TEST
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select VIDEOBUF2_DMA_CONTIG
++	select V4L2_FWNODE
++	help
++	  The port for an image sensor with an 8 bit parallel output. The
++	  sensor needs a driver of its own and a description in the device
++	  tree.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called rda-camera.
+diff --git a/drivers/media/platform/rda/Makefile b/drivers/media/platform/rda/Makefile
+new file mode 100644
+index 0000000..e3643c5
+--- /dev/null
++++ b/drivers/media/platform/rda/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_RDA_CAMERA) += rda-camera.o
+diff --git a/drivers/media/platform/rda/rda-camera.c b/drivers/media/platform/rda/rda-camera.c
+new file mode 100644
+index 0000000..36a041b
+--- /dev/null
++++ b/drivers/media/platform/rda/rda-camera.c
+@@ -0,0 +1,1238 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Camera port of the RDA8810PL
++ *
++ * Writes the pictures of an image sensor with an 8 bit parallel output to
++ * memory. The sensor has a driver of its own. It gets its clock from here, and
++ * resets and powers down the sensor by GPIOs.
++ *
++ * VSYNC has to be high during the picture and low between two pictures. This is
++ * what "vsync-active = <1>" in the device tree means here. A sensor that sends
++ * a high pulse between the pictures needs "vsync-active = <0>".
++ *
++ * The port has no idea of lines or of the size of a picture. It puts the bytes
++ * that arrive while HREF is active into a FIFO, and a DMA engine takes them from
++ * there in bursts. A burst that is not complete stays in the FIFO and would end
++ * up in the next picture, hence the FIFO reset after each picture. The DMA
++ * engine takes over the address when the first burst of a picture starts. The
++ * time between two pictures is therefore the time to write the next address.
++ *
++ * Registers and clock settings come from the driver for Linux 3.10
++ * (rda_camera_8810.c), Copyright (C) 2014 Rda electronics, Inc.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/cleanup.h>
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/property.h>
++#include <linux/slab.h>
++
++#include <media/v4l2-async.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mediabus.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#define CAM_CTRL		0x00
++#define CAM_CTRL_ENABLE		BIT(0)
++#define CAM_CTRL_FORMAT		GENMASK(5, 4)
++#define CAM_CTRL_VSYNC_LOW	BIT(10)
++#define CAM_CTRL_HREF_LOW	BIT(11)
++#define CAM_CTRL_REORDER	GENMASK(26, 24)
++#define CAM_STATUS		0x04
++#define CAM_STATUS_FIFO_EMPTY	BIT(4)
++#define CAM_IRQ_MASK		0x0c
++#define CAM_IRQ_CLEAR		0x10
++#define CAM_IRQ_CAUSE		0x14
++#define CAM_IRQ_OVERFLOW	BIT(0)
++#define CAM_IRQ_START		BIT(1)	/* VSYNC rises */
++#define CAM_IRQ_END		BIT(2)	/* VSYNC falls */
++#define CAM_IRQ_DMA_DONE	BIT(3)
++#define CAM_IRQ_ALL		GENMASK(3, 0)
++#define CAM_CMD_SET		0x18
++#define CAM_CMD_FIFO_RESET	BIT(8)
++#define CAM_CLK_OUT		0x28
++#define CAM_CLK_OUT_ENABLE	BIT(0)
++#define CAM_CLK_OUT_DIV_26M	BIT(4)	/* divide 26 MHz instead of the PLL */
++#define CAM_CLK_OUT_DIV		GENMASK(11, 8)
++#define CAM_CLK_OUT_SEL		GENMASK(13, 12)
++#define CAM_CLK_OUT_SEL_DIV	0
++#define CAM_CLK_OUT_SEL_26M	2
++#define CAM_CLK_OUT_OFF		0x3f00
++#define CAM_CLK_OUT_PCLK_FALL	BIT(28)
++#define CAM_AXI_CONFIG		0xac
++#define CAM_AXI_BURST		GENMASK(3, 0)	/* in units of 8 bytes, minus 1 */
++#define CAM_AXI_START		BIT(5)
++#define CAM_FRAME_ADDR		0xb0
++#define CAM_FRAME_SIZE		0xb4
++#define CAM_TC_COUNT		0xb8	/* bytes missing in this picture */
++
++#define CAM_UNIT		8	/* the DMA engine writes multiples of it */
++#define CAM_BURST_MAX		(16 * CAM_UNIT)
++
++#define CRYSTAL_RATE		26000000UL
++#define DIV_MIN			2
++#define DIV_MAX			17
++
++#define DEFAULT_WIDTH		640
++#define DEFAULT_HEIGHT		480
++
++struct rda_cam_format {
++	u32 fourcc;
++	u32 code;
++	u32 ctrl;
++	u8 bpp;			/* bytes per pixel */
++};
++
++struct rda_cam_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++struct rda_cam_stats {
++	u32 good;
++	u32 too_short;
++	u32 too_long;
++	u32 overflow;
++	u32 missed;
++	u32 empty;
++};
++
++struct rda_cam {
++	struct device *dev;
++	void __iomem *regs;
++	int irq;
++	struct clk *clk;
++	struct regulator *vddio;	/* of the pins */
++	u32 bus_flags;
++
++	/* The clock for the sensor */
++	struct clk_hw xclk;
++	unsigned long pll_rate;
++	u32 xclk_config;
++	bool xclk_on;
++	u32 pclk_config;	/* the pixel clock, set in the same register */
++	spinlock_t clk_lock;	/* for that register */
++
++	struct v4l2_device v4l2_dev;
++	struct v4l2_async_notifier notifier;
++	struct v4l2_subdev *sensor;
++	int sensor_pad;
++	struct video_device *vdev;
++
++	struct mutex lock;	/* of the video device and the queue */
++	struct vb2_queue queue;
++	struct v4l2_pix_format pix;
++	const struct rda_cam_format *format;
++	const struct rda_cam_format *formats[3];
++	unsigned int num_formats;
++
++	spinlock_t irqlock;	/* for everything below */
++	struct list_head buffers;
++	struct rda_cam_buffer *active;	/* NULL while the port is stopped */
++	u32 sequence;
++	bool in_picture;
++	bool dma_done;
++	bool overflow;
++	struct rda_cam_stats stats;
++};
++
++/*
++ * The port can swap the bytes of two pixels, so each order of Y, U and V
++ * becomes YUYV. Of the 16 bit formats, it swaps the two bytes with format 0 and
++ * leaves them alone with format 1.
++ */
++#define CTRL_FORMAT(format, reorder)			\
++	(FIELD_PREP_CONST(CAM_CTRL_FORMAT, format) |	\
++	 FIELD_PREP_CONST(CAM_CTRL_REORDER, reorder))
++
++static const struct rda_cam_format rda_cam_formats[] = {
++	{ V4L2_PIX_FMT_YUYV, MEDIA_BUS_FMT_YUYV8_2X8, CTRL_FORMAT(1, 0), 2 },
++	{ V4L2_PIX_FMT_YUYV, MEDIA_BUS_FMT_YVYU8_2X8, CTRL_FORMAT(1, 5), 2 },
++	{ V4L2_PIX_FMT_YUYV, MEDIA_BUS_FMT_UYVY8_2X8, CTRL_FORMAT(1, 6), 2 },
++	{ V4L2_PIX_FMT_YUYV, MEDIA_BUS_FMT_VYUY8_2X8, CTRL_FORMAT(1, 3), 2 },
++	{ V4L2_PIX_FMT_RGB565, MEDIA_BUS_FMT_RGB565_2X8_LE, CTRL_FORMAT(1, 0), 2 },
++	{ V4L2_PIX_FMT_RGB565, MEDIA_BUS_FMT_RGB565_2X8_BE, CTRL_FORMAT(0, 0), 2 },
++	{ V4L2_PIX_FMT_GREY, MEDIA_BUS_FMT_Y8_1X8, CTRL_FORMAT(1, 0), 1 },
++};
++
++static u32 cam_read(struct rda_cam *cam, u32 reg)
++{
++	return readl(cam->regs + reg);
++}
++
++static void cam_write(struct rda_cam *cam, u32 reg, u32 val)
++{
++	writel(val, cam->regs + reg);
++}
++
++/* ---- the clock for the sensor ------------------------------------------- */
++
++static void cam_write_clk_out(struct rda_cam *cam)
++{
++	cam_write(cam, CAM_CLK_OUT, cam->pclk_config |
++		  (cam->xclk_on ? cam->xclk_config : CAM_CLK_OUT_OFF));
++}
++
++static unsigned long cam_find_rate(struct rda_cam *cam, unsigned long want,
++				   u32 *config)
++{
++	unsigned long best = CRYSTAL_RATE;
++	unsigned int div;
++
++	*config = CAM_CLK_OUT_ENABLE |
++		  FIELD_PREP(CAM_CLK_OUT_SEL, CAM_CLK_OUT_SEL_26M);
++
++	for (div = DIV_MIN; div <= DIV_MAX; div++) {
++		u32 bits = CAM_CLK_OUT_ENABLE |
++			   FIELD_PREP(CAM_CLK_OUT_SEL, CAM_CLK_OUT_SEL_DIV) |
++			   FIELD_PREP(CAM_CLK_OUT_DIV, div - DIV_MIN);
++		unsigned long rate = CRYSTAL_RATE / div;
++
++		if (abs_diff(rate, want) < abs_diff(best, want)) {
++			best = rate;
++			*config = bits | CAM_CLK_OUT_DIV_26M;
++		}
++
++		rate = cam->pll_rate / div;
++		if (abs_diff(rate, want) < abs_diff(best, want)) {
++			best = rate;
++			*config = bits;
++		}
++	}
++
++	return best;
++}
++
++static struct rda_cam *xclk_to_cam(struct clk_hw *hw)
++{
++	return container_of(hw, struct rda_cam, xclk);
++}
++
++/*
++ * Without their supply, the pins let no clock out. A sensor driver turns the
++ * clock on before it talks to the sensor, so this also gives it working pins
++ * for RESET and PWDN.
++ */
++static int cam_xclk_prepare(struct clk_hw *hw)
++{
++	return regulator_enable(xclk_to_cam(hw)->vddio);
++}
++
++static void cam_xclk_unprepare(struct clk_hw *hw)
++{
++	regulator_disable(xclk_to_cam(hw)->vddio);
++}
++
++static int cam_xclk_enable(struct clk_hw *hw)
++{
++	struct rda_cam *cam = xclk_to_cam(hw);
++
++	guard(spinlock_irqsave)(&cam->clk_lock);
++	cam->xclk_on = true;
++	cam_write_clk_out(cam);
++
++	return 0;
++}
++
++static void cam_xclk_disable(struct clk_hw *hw)
++{
++	struct rda_cam *cam = xclk_to_cam(hw);
++
++	guard(spinlock_irqsave)(&cam->clk_lock);
++	cam->xclk_on = false;
++	cam_write_clk_out(cam);
++}
++
++static int cam_xclk_is_enabled(struct clk_hw *hw)
++{
++	return xclk_to_cam(hw)->xclk_on;
++}
++
++static unsigned long cam_xclk_recalc_rate(struct clk_hw *hw,
++					  unsigned long parent_rate)
++{
++	struct rda_cam *cam = xclk_to_cam(hw);
++	u32 config = cam->xclk_config;
++
++	if (FIELD_GET(CAM_CLK_OUT_SEL, config) == CAM_CLK_OUT_SEL_26M)
++		return CRYSTAL_RATE;
++
++	return (config & CAM_CLK_OUT_DIV_26M ? CRYSTAL_RATE : cam->pll_rate) /
++	       (FIELD_GET(CAM_CLK_OUT_DIV, config) + DIV_MIN);
++}
++
++static int cam_xclk_determine_rate(struct clk_hw *hw,
++				   struct clk_rate_request *req)
++{
++	u32 config;
++
++	req->rate = cam_find_rate(xclk_to_cam(hw), req->rate, &config);
++
++	return 0;
++}
++
++static int cam_xclk_set_rate(struct clk_hw *hw, unsigned long rate,
++			     unsigned long parent_rate)
++{
++	struct rda_cam *cam = xclk_to_cam(hw);
++	u32 config;
++
++	cam_find_rate(cam, rate, &config);
++
++	guard(spinlock_irqsave)(&cam->clk_lock);
++	cam->xclk_config = config;
++	if (cam->xclk_on)
++		cam_write_clk_out(cam);
++
++	return 0;
++}
++
++static const struct clk_ops cam_xclk_ops = {
++	.prepare = cam_xclk_prepare,
++	.unprepare = cam_xclk_unprepare,
++	.enable = cam_xclk_enable,
++	.disable = cam_xclk_disable,
++	.is_enabled = cam_xclk_is_enabled,
++	.recalc_rate = cam_xclk_recalc_rate,
++	.determine_rate = cam_xclk_determine_rate,
++	.set_rate = cam_xclk_set_rate,
++};
++
++static int cam_register_xclk(struct rda_cam *cam)
++{
++	/* The clock output only works while the port itself has a clock */
++	const struct clk_hw *parent = __clk_get_hw(cam->clk);
++	struct clk_init_data init = {
++		.name = "camera-xclk",
++		.ops = &cam_xclk_ops,
++		.parent_hws = &parent,
++		.num_parents = 1,
++	};
++	int ret;
++
++	cam_find_rate(cam, CRYSTAL_RATE, &cam->xclk_config);
++
++	cam->xclk.init = &init;
++	ret = devm_clk_hw_register(cam->dev, &cam->xclk);
++	if (ret)
++		return ret;
++
++	return devm_of_clk_add_hw_provider(cam->dev, of_clk_hw_simple_get,
++					   &cam->xclk);
++}
++
++/* ---- the port ------------------------------------------------------------ */
++
++static void cam_set_address(struct rda_cam *cam, struct rda_cam_buffer *buf)
++{
++	cam_write(cam, CAM_FRAME_ADDR,
++		  vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0));
++}
++
++/*
++ * Without a buffer, the port stands still. Started in the middle of a picture,
++ * it might write the rest of that picture, which the interrupt handler ignores.
++ */
++static void cam_start_port(struct rda_cam *cam, struct rda_cam_buffer *buf)
++{
++	u32 size = cam->pix.sizeimage;
++	u32 burst = min_t(u32, CAM_BURST_MAX, size & -size);
++	u32 ctrl = cam->format->ctrl;
++	u32 axi = FIELD_PREP(CAM_AXI_BURST, burst / CAM_UNIT - 1);
++
++	lockdep_assert_held(&cam->irqlock);
++
++	if (cam->bus_flags & V4L2_MBUS_VSYNC_ACTIVE_LOW)
++		ctrl |= CAM_CTRL_VSYNC_LOW;
++	if (cam->bus_flags & V4L2_MBUS_HSYNC_ACTIVE_LOW)
++		ctrl |= CAM_CTRL_HREF_LOW;
++
++	cam->active = buf;
++	cam->in_picture = false;
++
++	cam_write(cam, CAM_AXI_CONFIG, axi);
++	cam_write(cam, CAM_CTRL, ctrl);
++	cam_write(cam, CAM_IRQ_CLEAR, CAM_IRQ_ALL);
++	cam_write(cam, CAM_IRQ_MASK, CAM_IRQ_ALL);
++	cam_set_address(cam, buf);
++	cam_write(cam, CAM_FRAME_SIZE, size);
++	cam_write(cam, CAM_CMD_SET, CAM_CMD_FIFO_RESET);
++	cam_write(cam, CAM_CTRL, ctrl | CAM_CTRL_ENABLE);
++	cam_write(cam, CAM_AXI_CONFIG, axi | CAM_AXI_START);
++}
++
++static void cam_stop_port(struct rda_cam *cam)
++{
++	cam_write(cam, CAM_IRQ_MASK, 0);
++	cam_write(cam, CAM_AXI_CONFIG, 0);
++	cam_write(cam, CAM_CTRL, 0);
++	cam_write(cam, CAM_CMD_SET, CAM_CMD_FIFO_RESET);
++	cam_write(cam, CAM_IRQ_CLEAR, CAM_IRQ_ALL);
++	/* Also waits for the writes above. A burst might still be on its way. */
++	cam_read(cam, CAM_CTRL);
++	udelay(1);
++	cam->active = NULL;
++}
++
++/*
++ * The port sees VSYNC only while the pixel clock runs. When the clock starts,
++ * the level from before might look like a picture that ends right away. Without
++ * HREF, all pictures are empty.
++ */
++static bool cam_picture_is_empty(struct rda_cam *cam)
++{
++	return !cam->dma_done && !cam->overflow &&
++	       !cam_read(cam, CAM_TC_COUNT);
++}
++
++static void cam_finish_picture(struct rda_cam *cam)
++{
++	struct rda_cam_buffer *buf = cam->active;
++	struct rda_cam_buffer *next;
++	bool good = false;
++
++	/*
++	 * A long picture starts again at the beginning of the buffer, or leaves
++	 * a rest in the FIFO. The rest of an earlier picture, which an interrupt
++	 * came too late for, shifts this one and so leaves the same number of
++	 * bytes.
++	 */
++	if (cam->overflow)
++		cam->stats.overflow++;
++	else if (!cam->dma_done)
++		cam->stats.too_short++;
++	else if (cam_read(cam, CAM_TC_COUNT) ||
++		 !(cam_read(cam, CAM_STATUS) & CAM_STATUS_FIFO_EMPTY))
++		cam->stats.too_long++;
++	else
++		good = true;
++
++	if (good)
++		cam->stats.good++;
++
++	cam->in_picture = false;
++
++	next = list_first_entry_or_null(&cam->buffers, struct rda_cam_buffer,
++					list);
++	if (next) {
++		list_del(&next->list);
++		cam_write(cam, CAM_CMD_SET, CAM_CMD_FIFO_RESET);
++		cam_set_address(cam, next);
++		cam->active = next;
++	} else {
++		cam_stop_port(cam);
++	}
++
++	buf->vb.vb2_buf.timestamp = ktime_get_ns();
++	buf->vb.sequence = cam->sequence++;
++	buf->vb.field = V4L2_FIELD_NONE;
++	vb2_buffer_done(&buf->vb.vb2_buf,
++			good ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++}
++
++static irqreturn_t cam_irq(int irq, void *data)
++{
++	struct rda_cam *cam = data;
++	u32 cause;
++
++	guard(spinlock)(&cam->irqlock);
++
++	if (!cam->active)
++		return IRQ_NONE;
++
++	cause = cam_read(cam, CAM_IRQ_CAUSE);
++	if (!cause)
++		return IRQ_NONE;
++	cam_write(cam, CAM_IRQ_CLEAR, cause);
++
++	if ((cause & CAM_IRQ_START) && (cause & CAM_IRQ_END) &&
++	    cam->in_picture) {
++		/*
++		 * Too late: the next picture goes to the same buffer already.
++		 * That one is checked at its own end.
++		 */
++		cam->stats.missed++;
++		cam->sequence++;
++		cam->dma_done = false;
++		cam->overflow = false;
++		return IRQ_HANDLED;
++	}
++
++	if (cause & CAM_IRQ_START) {
++		cam->in_picture = true;
++		cam->dma_done = false;
++		cam->overflow = false;
++	}
++
++	if (cause & CAM_IRQ_OVERFLOW)
++		cam->overflow = true;
++	if (cause & CAM_IRQ_DMA_DONE)
++		cam->dma_done = true;
++
++	if (cause & CAM_IRQ_END) {
++		if (cam->in_picture && cam_picture_is_empty(cam)) {
++			cam->stats.empty++;
++			cam->in_picture = false;
++		}
++
++		if (cam->in_picture)
++			cam_finish_picture(cam);
++		else
++			cam_write(cam, CAM_CMD_SET, CAM_CMD_FIFO_RESET);
++	}
++
++	return IRQ_HANDLED;
++}
++
++/* ---- buffers --------------------------------------------------------------- */
++
++static struct rda_cam_buffer *to_cam_buffer(struct vb2_buffer *vb)
++{
++	return container_of(to_vb2_v4l2_buffer(vb), struct rda_cam_buffer, vb);
++}
++
++static int cam_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
++			   unsigned int *num_planes, unsigned int sizes[],
++			   struct device *alloc_devs[])
++{
++	struct rda_cam *cam = vb2_get_drv_priv(q);
++
++	if (*num_planes)
++		return sizes[0] < cam->pix.sizeimage ? -EINVAL : 0;
++
++	*num_planes = 1;
++	sizes[0] = cam->pix.sizeimage;
++
++	return 0;
++}
++
++static int cam_buf_prepare(struct vb2_buffer *vb)
++{
++	struct rda_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
++
++	if (vb2_plane_size(vb, 0) < cam->pix.sizeimage)
++		return -EINVAL;
++
++	vb2_set_plane_payload(vb, 0, cam->pix.sizeimage);
++
++	return 0;
++}
++
++static void cam_buf_queue(struct vb2_buffer *vb)
++{
++	struct rda_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct rda_cam_buffer *buf = to_cam_buffer(vb);
++
++	guard(spinlock_irqsave)(&cam->irqlock);
++
++	if (vb2_start_streaming_called(vb->vb2_queue) && !cam->active)
++		cam_start_port(cam, buf);
++	else
++		list_add_tail(&buf->list, &cam->buffers);
++}
++
++static void cam_return_buffers(struct rda_cam *cam, enum vb2_buffer_state state)
++{
++	struct rda_cam_buffer *buf, *tmp;
++
++	lockdep_assert_held(&cam->irqlock);
++
++	list_for_each_entry_safe(buf, tmp, &cam->buffers, list) {
++		list_del(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++}
++
++static int cam_power_on(struct rda_cam *cam)
++{
++	int ret;
++
++	ret = regulator_enable(cam->vddio);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(cam->clk);
++	if (ret)
++		regulator_disable(cam->vddio);
++
++	return ret;
++}
++
++static void cam_power_off(struct rda_cam *cam)
++{
++	clk_disable_unprepare(cam->clk);
++	regulator_disable(cam->vddio);
++}
++
++static void cam_stop(struct rda_cam *cam, enum vb2_buffer_state state)
++{
++	scoped_guard(spinlock_irq, &cam->irqlock) {
++		struct rda_cam_buffer *active = cam->active;
++
++		cam_stop_port(cam);
++		if (active)
++			list_add(&active->list, &cam->buffers);
++		cam_return_buffers(cam, state);
++	}
++
++	/* The handler must not read a register without the clock */
++	synchronize_irq(cam->irq);
++	cam_power_off(cam);
++}
++
++static int cam_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct rda_cam *cam = vb2_get_drv_priv(q);
++	struct rda_cam_buffer *buf;
++	int ret;
++
++	ret = cam_power_on(cam);
++	if (ret) {
++		guard(spinlock_irq)(&cam->irqlock);
++		cam_return_buffers(cam, VB2_BUF_STATE_QUEUED);
++		return ret;
++	}
++
++	ret = v4l2_subdev_call(cam->sensor, core, s_power, 1);
++	if (ret && ret != -ENOIOCTLCMD)
++		goto err_stop;
++
++	scoped_guard(spinlock_irq, &cam->clk_lock) {
++		cam->pclk_config =
++			cam->bus_flags & V4L2_MBUS_PCLK_SAMPLE_FALLING ?
++			CAM_CLK_OUT_PCLK_FALL : 0;
++		cam_write_clk_out(cam);
++	}
++
++	scoped_guard(spinlock_irq, &cam->irqlock) {
++		cam->sequence = 0;
++		memset(&cam->stats, 0, sizeof(cam->stats));
++		buf = list_first_entry(&cam->buffers, struct rda_cam_buffer,
++				       list);
++		list_del(&buf->list);
++		cam_start_port(cam, buf);
++	}
++
++	ret = v4l2_subdev_call(cam->sensor, video, s_stream, 1);
++	if (ret) {
++		dev_err(cam->dev, "cannot start the sensor: %d\n", ret);
++		goto err_power;
++	}
++
++	return 0;
++
++err_power:
++	v4l2_subdev_call(cam->sensor, core, s_power, 0);
++err_stop:
++	cam_stop(cam, VB2_BUF_STATE_QUEUED);
++	return ret;
++}
++
++static void cam_stop_streaming(struct vb2_queue *q)
++{
++	struct rda_cam *cam = vb2_get_drv_priv(q);
++	int ret;
++
++	ret = v4l2_subdev_call(cam->sensor, video, s_stream, 0);
++	if (ret)
++		dev_err(cam->dev, "cannot stop the sensor: %d\n", ret);
++
++	v4l2_subdev_call(cam->sensor, core, s_power, 0);
++	cam_stop(cam, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops cam_queue_ops = {
++	.queue_setup = cam_queue_setup,
++	.buf_prepare = cam_buf_prepare,
++	.buf_queue = cam_buf_queue,
++	.start_streaming = cam_start_streaming,
++	.stop_streaming = cam_stop_streaming,
++};
++
++/* ---- the video device -------------------------------------------------- */
++
++static const struct rda_cam_format *cam_find_format(struct rda_cam *cam,
++						    u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < cam->num_formats; i++)
++		if (cam->formats[i]->fourcc == fourcc)
++			return cam->formats[i];
++
++	return NULL;
++}
++
++/* The size is up to the sensor, which takes the nearest one that it has */
++static int cam_apply_format(struct rda_cam *cam, struct v4l2_pix_format *pix,
++			    const struct rda_cam_format **result, u32 which)
++{
++	const struct rda_cam_format *format;
++	struct v4l2_subdev_format sensor = {
++		.which = which,
++		.pad = cam->sensor_pad,
++	};
++	int ret;
++
++	format = cam_find_format(cam, pix->pixelformat);
++	if (!format)
++		format = cam->formats[0];
++
++	pix->field = V4L2_FIELD_NONE;
++	v4l2_fill_mbus_format(&sensor.format, pix, format->code);
++
++	if (which == V4L2_SUBDEV_FORMAT_TRY)
++		ret = v4l2_subdev_call_state_try(cam->sensor, pad, set_fmt,
++						 &sensor);
++	else
++		ret = v4l2_subdev_call_state_active(cam->sensor, pad, set_fmt,
++						    &sensor);
++	if (ret)
++		return ret;
++
++	if (sensor.format.code != format->code)
++		return -EINVAL;
++
++	v4l2_fill_pix_format(pix, &sensor.format);
++	pix->pixelformat = format->fourcc;
++	pix->field = V4L2_FIELD_NONE;
++	pix->bytesperline = pix->width * format->bpp;
++	pix->sizeimage = pix->bytesperline * pix->height;
++	if (!pix->sizeimage || !IS_ALIGNED(pix->sizeimage, CAM_UNIT))
++		return -EINVAL;
++
++	*result = format;
++
++	return 0;
++}
++
++static int cam_querycap(struct file *file, void *priv,
++			struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, KBUILD_MODNAME, sizeof(cap->driver));
++	strscpy(cap->card, "RDA8810PL camera port", sizeof(cap->card));
++
++	return 0;
++}
++
++static int cam_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	struct rda_cam *cam = video_drvdata(file);
++
++	if (f->index >= cam->num_formats)
++		return -EINVAL;
++
++	f->pixelformat = cam->formats[f->index]->fourcc;
++
++	return 0;
++}
++
++static int cam_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rda_cam *cam = video_drvdata(file);
++
++	f->fmt.pix = cam->pix;
++
++	return 0;
++}
++
++static int cam_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rda_cam *cam = video_drvdata(file);
++	const struct rda_cam_format *format;
++
++	return cam_apply_format(cam, &f->fmt.pix, &format,
++				V4L2_SUBDEV_FORMAT_TRY);
++}
++
++static int cam_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rda_cam *cam = video_drvdata(file);
++	int ret;
++
++	if (vb2_is_busy(&cam->queue))
++		return -EBUSY;
++
++	ret = cam_apply_format(cam, &f->fmt.pix, &cam->format,
++			       V4L2_SUBDEV_FORMAT_ACTIVE);
++	if (ret)
++		return ret;
++
++	cam->pix = f->fmt.pix;
++
++	return 0;
++}
++
++static int cam_enum_framesizes(struct file *file, void *priv,
++			       struct v4l2_frmsizeenum *fsize)
++{
++	struct rda_cam *cam = video_drvdata(file);
++	const struct rda_cam_format *format;
++	struct v4l2_subdev_frame_size_enum fse = {
++		.index = fsize->index,
++		.pad = cam->sensor_pad,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	int ret;
++
++	format = cam_find_format(cam, fsize->pixel_format);
++	if (!format)
++		return -EINVAL;
++
++	fse.code = format->code;
++	ret = v4l2_subdev_call_state_active(cam->sensor, pad, enum_frame_size,
++					    &fse);
++	if (ret)
++		return ret;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++	fsize->discrete.width = fse.max_width;
++	fsize->discrete.height = fse.max_height;
++
++	return 0;
++}
++
++static int cam_enum_frameintervals(struct file *file, void *priv,
++				   struct v4l2_frmivalenum *fival)
++{
++	struct rda_cam *cam = video_drvdata(file);
++	const struct rda_cam_format *format;
++	struct v4l2_subdev_frame_interval_enum fie = {
++		.index = fival->index,
++		.pad = cam->sensor_pad,
++		.width = fival->width,
++		.height = fival->height,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	int ret;
++
++	format = cam_find_format(cam, fival->pixel_format);
++	if (!format)
++		return -EINVAL;
++
++	fie.code = format->code;
++	ret = v4l2_subdev_call_state_active(cam->sensor, pad,
++					    enum_frame_interval, &fie);
++	if (ret)
++		return ret;
++
++	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++	fival->discrete = fie.interval;
++
++	return 0;
++}
++
++static int cam_g_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
++{
++	struct rda_cam *cam = video_drvdata(file);
++
++	return v4l2_g_parm_cap(video_devdata(file), cam->sensor, a);
++}
++
++static int cam_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
++{
++	struct rda_cam *cam = video_drvdata(file);
++
++	return v4l2_s_parm_cap(video_devdata(file), cam->sensor, a);
++}
++
++static int cam_enum_input(struct file *file, void *priv, struct v4l2_input *i)
++{
++	if (i->index)
++		return -EINVAL;
++
++	i->type = V4L2_INPUT_TYPE_CAMERA;
++	strscpy(i->name, "Camera", sizeof(i->name));
++
++	return 0;
++}
++
++static int cam_g_input(struct file *file, void *priv, unsigned int *i)
++{
++	*i = 0;
++
++	return 0;
++}
++
++static int cam_s_input(struct file *file, void *priv, unsigned int i)
++{
++	return i ? -EINVAL : 0;
++}
++
++/* For whoever connects a new camera: v4l2-ctl --log-status */
++static int cam_log_status(struct file *file, void *priv)
++{
++	struct rda_cam *cam = video_drvdata(file);
++	struct rda_cam_stats stats;
++
++	scoped_guard(spinlock_irq, &cam->irqlock)
++		stats = cam->stats;
++
++	v4l2_info(&cam->v4l2_dev,
++		  "pictures: %u good, %u too short, %u too long, %u with a FIFO overflow, %u missed, %u empty\n",
++		  stats.good, stats.too_short, stats.too_long, stats.overflow,
++		  stats.missed, stats.empty);
++
++	return v4l2_ctrl_log_status(file, priv);
++}
++
++static const struct v4l2_ioctl_ops cam_ioctl_ops = {
++	.vidioc_querycap = cam_querycap,
++	.vidioc_enum_fmt_vid_cap = cam_enum_fmt,
++	.vidioc_g_fmt_vid_cap = cam_g_fmt,
++	.vidioc_try_fmt_vid_cap = cam_try_fmt,
++	.vidioc_s_fmt_vid_cap = cam_s_fmt,
++	.vidioc_enum_framesizes = cam_enum_framesizes,
++	.vidioc_enum_frameintervals = cam_enum_frameintervals,
++	.vidioc_g_parm = cam_g_parm,
++	.vidioc_s_parm = cam_s_parm,
++	.vidioc_enum_input = cam_enum_input,
++	.vidioc_g_input = cam_g_input,
++	.vidioc_s_input = cam_s_input,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++	.vidioc_log_status = cam_log_status,
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++static const struct v4l2_file_operations cam_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.read = vb2_fop_read,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++/* ---- finding the sensor -------------------------------------------------- */
++
++static struct rda_cam *notifier_to_cam(struct v4l2_async_notifier *notifier)
++{
++	return container_of(notifier, struct rda_cam, notifier);
++}
++
++static int cam_sensor_bound(struct v4l2_async_notifier *notifier,
++			    struct v4l2_subdev *sensor,
++			    struct v4l2_async_connection *asc)
++{
++	struct rda_cam *cam = notifier_to_cam(notifier);
++	int pad;
++
++	pad = media_entity_get_fwnode_pad(&sensor->entity, sensor->fwnode,
++					  MEDIA_PAD_FL_SOURCE);
++	if (pad < 0)
++		return pad;
++
++	cam->sensor = sensor;
++	cam->sensor_pad = pad;
++
++	return 0;
++}
++
++/* One format of the sensor for each format that programs can choose */
++static void cam_find_formats(struct rda_cam *cam)
++{
++	struct v4l2_subdev_mbus_code_enum code = {
++		.pad = cam->sensor_pad,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	unsigned int i;
++
++	cam->num_formats = 0;
++
++	for (; !v4l2_subdev_call_state_active(cam->sensor, pad, enum_mbus_code,
++					      &code); code.index++) {
++		for (i = 0; i < ARRAY_SIZE(rda_cam_formats); i++) {
++			const struct rda_cam_format *f = &rda_cam_formats[i];
++
++			if (f->code == code.code &&
++			    !cam_find_format(cam, f->fourcc) &&
++			    !WARN_ON(cam->num_formats == ARRAY_SIZE(cam->formats)))
++				cam->formats[cam->num_formats++] = f;
++		}
++	}
++}
++
++static int cam_sensor_complete(struct v4l2_async_notifier *notifier)
++{
++	struct rda_cam *cam = notifier_to_cam(notifier);
++	struct video_device *vdev;
++	int ret;
++
++	cam_find_formats(cam);
++	if (!cam->num_formats) {
++		dev_err(cam->dev, "%s has no format that the port can receive\n",
++			cam->sensor->name);
++		return -EINVAL;
++	}
++
++	cam->pix = (struct v4l2_pix_format) {
++		.width = DEFAULT_WIDTH,
++		.height = DEFAULT_HEIGHT,
++		.pixelformat = cam->formats[0]->fourcc,
++	};
++	ret = cam_apply_format(cam, &cam->pix, &cam->format,
++			       V4L2_SUBDEV_FORMAT_ACTIVE);
++	if (ret) {
++		dev_err(cam->dev, "cannot set a format of %s: %d\n",
++			cam->sensor->name, ret);
++		return ret;
++	}
++
++	vdev = video_device_alloc();
++	if (!vdev)
++		return -ENOMEM;
++
++	strscpy(vdev->name, KBUILD_MODNAME, sizeof(vdev->name));
++	vdev->fops = &cam_fops;
++	vdev->ioctl_ops = &cam_ioctl_ops;
++	vdev->release = video_device_release;
++	vdev->v4l2_dev = &cam->v4l2_dev;
++	vdev->ctrl_handler = cam->sensor->ctrl_handler;
++	vdev->queue = &cam->queue;
++	vdev->lock = &cam->lock;
++	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++			    V4L2_CAP_READWRITE;
++	video_set_drvdata(vdev, cam);
++
++	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++	if (ret) {
++		video_device_release(vdev);
++		return ret;
++	}
++
++	cam->vdev = vdev;
++	dev_info(cam->dev, "%s is %s\n", cam->sensor->name,
++		 video_device_node_name(vdev));
++
++	return 0;
++}
++
++static void cam_sensor_unbind(struct v4l2_async_notifier *notifier,
++			      struct v4l2_subdev *sensor,
++			      struct v4l2_async_connection *asc)
++{
++	struct rda_cam *cam = notifier_to_cam(notifier);
++
++	/* Stops a program that is recording. Afterwards, it can only close. */
++	if (cam->vdev)
++		vb2_video_unregister_device(cam->vdev);
++	cam->vdev = NULL;
++	cam->sensor = NULL;
++}
++
++static const struct v4l2_async_notifier_operations cam_notifier_ops = {
++	.bound = cam_sensor_bound,
++	.complete = cam_sensor_complete,
++	.unbind = cam_sensor_unbind,
++};
++
++static int cam_find_sensor(struct rda_cam *cam)
++{
++	struct v4l2_fwnode_endpoint bus = { .bus_type = V4L2_MBUS_PARALLEL };
++	struct fwnode_handle *ep __free(fwnode_handle) =
++		fwnode_graph_get_endpoint_by_id(dev_fwnode(cam->dev), 0, 0, 0);
++	struct v4l2_async_connection *asc;
++	int ret;
++
++	if (!ep)
++		return dev_err_probe(cam->dev, -EINVAL,
++				     "no sensor in the device tree\n");
++
++	ret = v4l2_fwnode_endpoint_parse(ep, &bus);
++	if (ret)
++		return dev_err_probe(cam->dev, ret,
++				     "error in the endpoint of the device tree\n");
++	cam->bus_flags = bus.bus.parallel.flags;
++
++	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
++	cam->notifier.ops = &cam_notifier_ops;
++
++	asc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++					      struct v4l2_async_connection);
++	ret = PTR_ERR_OR_ZERO(asc);
++	if (!ret)
++		ret = v4l2_async_nf_register(&cam->notifier);
++	if (ret)
++		v4l2_async_nf_cleanup(&cam->notifier);
++
++	return ret;
++}
++
++/* ---- probe ----------------------------------------------------------------- */
++
++/*
++ * A program might still have the video device open when the driver is gone, and
++ * its buffers go back to the reserved memory only when it closes the device.
++ */
++static void cam_release(struct v4l2_device *v4l2_dev)
++{
++	struct rda_cam *cam = container_of(v4l2_dev, struct rda_cam, v4l2_dev);
++
++	of_reserved_mem_device_release(cam->dev);
++	put_device(cam->dev);
++	mutex_destroy(&cam->lock);
++	kfree(cam);
++}
++
++static void cam_put(void *data)
++{
++	struct rda_cam *cam = data;
++
++	v4l2_device_unregister(&cam->v4l2_dev);
++	v4l2_device_put(&cam->v4l2_dev);
++}
++
++static int cam_init_queue(struct rda_cam *cam)
++{
++	struct vb2_queue *q = &cam->queue;
++
++	/* No DMABUF: the reserved memory has no struct page */
++	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	q->io_modes = VB2_MMAP | VB2_READ;
++	q->lock = &cam->lock;
++	q->drv_priv = cam;
++	q->buf_struct_size = sizeof(struct rda_cam_buffer);
++	q->ops = &cam_queue_ops;
++	q->mem_ops = &vb2_dma_contig_memops;
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->min_queued_buffers = 1;
++	q->dev = cam->dev;
++
++	return vb2_queue_init(q);
++}
++
++static int rda_camera_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rda_cam *cam;
++	struct clk *pll;
++	int ret;
++
++	cam = kzalloc(sizeof(*cam), GFP_KERNEL);
++	if (!cam)
++		return -ENOMEM;
++
++	cam->dev = dev;
++	mutex_init(&cam->lock);
++	spin_lock_init(&cam->clk_lock);
++	spin_lock_init(&cam->irqlock);
++	INIT_LIST_HEAD(&cam->buffers);
++
++	cam->v4l2_dev.release = cam_release;
++	ret = v4l2_device_register(dev, &cam->v4l2_dev);
++	if (ret) {
++		kfree(cam);
++		return ret;
++	}
++	get_device(dev);
++
++	/* The first one, so that the memory is freed after everything else */
++	ret = devm_add_action_or_reset(dev, cam_put, cam);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, cam);
++
++	cam->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(cam->regs))
++		return PTR_ERR(cam->regs);
++
++	cam->irq = platform_get_irq(pdev, 0);
++	if (cam->irq < 0)
++		return cam->irq;
++
++	cam->clk = devm_clk_get(dev, "camera");
++	if (IS_ERR(cam->clk))
++		return dev_err_probe(dev, PTR_ERR(cam->clk), "no clock\n");
++
++	pll = devm_clk_get(dev, "bus");
++	if (IS_ERR(pll))
++		return dev_err_probe(dev, PTR_ERR(pll), "no bus clock\n");
++	cam->pll_rate = clk_get_rate(pll) / 8;
++
++	cam->vddio = devm_regulator_get(dev, "vddio");
++	if (IS_ERR(cam->vddio))
++		return dev_err_probe(dev, PTR_ERR(cam->vddio),
++				     "no supply for the pins\n");
++
++	ret = of_reserved_mem_device_init(dev);
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(dev, ret, "no memory for pictures\n");
++
++	ret = clk_prepare_enable(cam->clk);
++	if (ret)
++		return ret;
++	cam_stop_port(cam);
++	cam_write_clk_out(cam);
++	clk_disable_unprepare(cam->clk);
++
++	ret = devm_request_irq(dev, cam->irq, cam_irq, 0, dev_name(dev), cam);
++	if (ret)
++		return ret;
++
++	ret = cam_init_queue(cam);
++	if (ret)
++		return ret;
++
++	ret = cam_register_xclk(cam);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot register the clock\n");
++
++	return cam_find_sensor(cam);
++}
++
++static void rda_camera_remove(struct platform_device *pdev)
++{
++	struct rda_cam *cam = platform_get_drvdata(pdev);
++
++	v4l2_async_nf_unregister(&cam->notifier);
++	v4l2_async_nf_cleanup(&cam->notifier);
++}
++
++static const struct of_device_id rda_camera_of_match[] = {
++	{ .compatible = "rda,8810pl-camera" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_camera_of_match);
++
++static struct platform_driver rda_camera_driver = {
++	.probe = rda_camera_probe,
++	.remove = rda_camera_remove,
++	.driver = {
++		.name = "rda-camera",
++		.of_match_table = rda_camera_of_match,
++		/* A sensor driver might use the clock */
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(rda_camera_driver);
++
++MODULE_DESCRIPTION("Camera port of the RDA8810PL");
++MODULE_LICENSE("GPL");

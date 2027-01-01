@@ -1,0 +1,51 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * A camera with an OV2640 (2 megapixels) on the camera connector J14, which
+ * becomes /dev/video0. Read the section "Camera" of the README before you
+ * connect one: most modules have their contacts in the opposite order, and
+ * contacts 10, 23 and 24 of J14 must not be connected to the camera.
+ *
+ * Nobody has tried this with a real camera yet.
+ *
+ * Contact 10 has 1.8 V while the camera is in use, because the processor needs
+ * this supply for its own camera pins. That is too much for the core of this
+ * sensor, which has a regulator of its own for it.
+ */
+&camera {
+	status = "okay";
+
+	port {
+		camera_in: endpoint {
+			remote-endpoint = <&ov2640_out>;
+			bus-width = <8>;
+			/* The sensor sends a high VSYNC between two pictures */
+			vsync-active = <0>;
+			hsync-active = <1>;
+			/* The data is valid when the pixel clock rises */
+			pclk-sample = <1>;
+		};
+	};
+};
+
+&i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	ov2640: camera@30 {
+		compatible = "ovti,ov2640";
+		reg = <0x30>;
+		clocks = <&camera>;
+		clock-names = "xvclk";
+		/* GPIO_B10 and B11: 1 is "active low", 0 is "active high" */
+		resetb-gpios = <&gpiob 10 1>;
+		pwdn-gpios = <&gpiob 11 0>;
+
+		port {
+			ov2640_out: endpoint {
+				remote-endpoint = <&camera_in>;
+			};
+		};
+	};
+};

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 10:45:38 +0200
+Subject: [PATCH] clk: rda8810: add the clock gate of the camera port
+
+It is on after a start, so nothing changes for a board without a camera.
+
+The driver used the position of a clock in its list as its number, and the
+list has no entries for CLK_VOC2 and CLK_EMMC. Use the numbers of the
+binding, so that a clock can come after them.
+---
+ drivers/clk/rda/clk-rda8810.c                | 22 +++++++++++++++++---
+ include/dt-bindings/clock/rda,8810pl-apclk.h |  1 +
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/clk/rda/clk-rda8810.c b/drivers/clk/rda/clk-rda8810.c
+index 38c539f..bac775e 100644
+--- a/drivers/clk/rda/clk-rda8810.c
++++ b/drivers/clk/rda/clk-rda8810.c
+@@ -494,6 +494,9 @@ static unsigned long rda8810_clk_recalc_rate(struct clk_hw *clk,
+ 	case CLK_UART2:
+ 	case CLK_UART3:
+ 		return apsys_get_uart_clock(reg);
++	/* Only a gate */
++	case CLK_CAMERA:
++		return parent_rate;
+ 	default:
+ 		return 0;
+ 	}
+@@ -583,6 +586,11 @@ static struct rda_clk_hw rda8810_clk_voc_desc = RDA_CLK_INIT(CLK_VOC, "voc",
+ 		0, 0xEC, AP_REG_APO_ENABLE,
+ 		AP_ENABLE_APOC_VOC | AP_ENABLE_APOC_VOC_CORE | AP_ENABLE_APOC_VOC_ALWAYS);
+ 
++/* GCG peripherals */
++static struct rda_clk_hw rda8810_clk_camera_desc = RDA_CLK_INIT(CLK_CAMERA, "camera",
++		(const struct clk_parent_data[]) { { .hw = &rda8810_clk_gcg_desc.hw } },
++		0, 0xD0, AP_REG_GCG_ENABLE, AP_ENABLE_GCG_CAMERA);
++
+ /* APB1 peripherals */
+ static struct rda_clk_hw rda8810_clk_spiflash_desc = RDA_CLK_INIT(CLK_SFLSH, "spiflash",
+ 		(const struct clk_parent_data[]) { { .hw = &rda8810_clk_apb1_desc.hw } },
+@@ -620,6 +628,8 @@ static struct rda_clk_hw *const rda8810_clk_list[] = {
+ 	&rda8810_clk_vpu_desc,
+ 	&rda8810_clk_voc_desc,
+ 
++	&rda8810_clk_camera_desc,
++
+ 	&rda8810_clk_spiflash_desc,
+ 
+ 	&rda8810_clk_uart_desc[0],
+@@ -627,6 +637,9 @@ static struct rda_clk_hw *const rda8810_clk_list[] = {
+ 	&rda8810_clk_uart_desc[2],
+ };
+ 
++/* Some of the numbers below have no clock */
++#define RDA8810_NUM_CLOCKS	(CLK_CAMERA + 1)
++
+ static const struct rda8810_reset_list rda8810_rst_data[] = {
+ 	/* ID, REG */
+ 
+@@ -709,11 +722,15 @@ static int rda8810_clk_register(struct rda_clk_priv *priv)
+ 	int i;
+ 
+ 	onecell_data = devm_kzalloc(dev,
+-			struct_size(onecell_data, hws, ARRAY_SIZE(rda8810_clk_list)),
++			struct_size(onecell_data, hws, RDA8810_NUM_CLOCKS),
+ 			GFP_KERNEL);
+ 	if (!onecell_data)
+ 		return -ENOMEM;
+ 
++	onecell_data->num = RDA8810_NUM_CLOCKS;
++	for (i = 0; i < RDA8810_NUM_CLOCKS; i++)
++		onecell_data->hws[i] = ERR_PTR(-ENOENT);
++
+ 	for (i = 0; i < ARRAY_SIZE(rda8810_clk_list); i++) {
+ 		rda8810_clk_list[i]->priv = priv;
+ 
+@@ -722,9 +739,8 @@ static int rda8810_clk_register(struct rda_clk_priv *priv)
+ 			dev_err(dev, "Failed to register clock: %d\n", ret);
+ 			return ret;
+ 		}
+-		onecell_data->hws[i] = &rda8810_clk_list[i]->hw;
++		onecell_data->hws[rda8810_clk_list[i]->id] = &rda8810_clk_list[i]->hw;
+ 	}
+-	onecell_data->num = i;
+ 	priv->onecell = onecell_data;
+ 
+ 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, onecell_data);
+diff --git a/include/dt-bindings/clock/rda,8810pl-apclk.h b/include/dt-bindings/clock/rda,8810pl-apclk.h
+index b6d68af..ad5822c 100644
+--- a/include/dt-bindings/clock/rda,8810pl-apclk.h
++++ b/include/dt-bindings/clock/rda,8810pl-apclk.h
+@@ -22,6 +22,7 @@
+ #define CLK_UART3			15
+ #define CLK_VOC2			16
+ #define CLK_EMMC			17
++#define CLK_CAMERA			18
+ 
+ /* resets */
+ #define RST_CPU			0

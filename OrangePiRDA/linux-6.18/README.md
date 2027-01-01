@@ -4,7 +4,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 
 | Works | Does not work yet |
 |---|---|
-| SD card, including TRIM | [Camera](#camera), NAND |
+| SD card, including TRIM | NAND |
 | USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
 | [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
@@ -20,6 +20,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 
 **Not tried yet**, although the drivers and instructions are here:
 
+- [A camera](#camera): its drivers only got pictures that a program made
 - [CAN](#can) with any module: only the driver was loaded
 - A PCM5102A DAC for [sound over I2S](#sound-over-i2s)
 - SPI with a real device: it was tested with a wire from MOSI to MISO
@@ -36,13 +37,13 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, the camera connector, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot, see [Bootloader](#bootloader)
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
-- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, I2S, swap and SD card were measured, with the tools for it
+- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, I2S, the camera port, swap and SD card were measured, with the tools for it
 
 ## Building
 
@@ -346,9 +347,16 @@ The signals of the board are 2.8 V, and it must never get more. A module for 5 V
 
 ### Camera
 
-There is no driver yet, and no camera was ever connected. What is known about the connector (J14) so far:
+**Nobody has connected a camera yet.** The drivers for the connector J14 passed [many tests](tools/MEASURING.md#the-camera-port), but with pictures that a program made on the pins of the processor, much slower than a camera sends them.
 
-**Do not plug an OV2640 module of an ESP32-CAM into it**, although it has 24 contacts too and fits mechanically. With the lens up its contacts are in the reversed order, and with the lens down the metal plate on its cable can short the contacts of the board. Seen from above, with the 40-pin header at the top:
+| Sensor | Found in | Example | Contact 10 of J14 |
+|---|---|---|---|
+| GC2035 | probably the camera in the manual of the board | `gc2035.dts` | connected: 1.8 V for its core |
+| OV2640 | many 24-pin modules, such as those of the ESP32-CAM | `ov2640.dts` | **must not be connected** |
+
+#### Before you connect one
+
+**Do not plug an OV2640 module of an ESP32-CAM into J14**, although it has 24 contacts too and fits mechanically. With the lens up its contacts are in the reversed order, and with the lens down the metal plate on its cable can short the contacts of the board. Seen from above, with the 40-pin header at the top:
 
 ```
  micro-USB end                              LED end
@@ -356,25 +364,40 @@ There is no driver yet, and no camera was ever connected. What is known about th
  OV2640, lens up:     24 23 22 ...  3  2  1
 ```
 
-A module fits only if its contact 1 is at the micro-USB end while its contacts face the board. Many cables have 1 and 24 printed on them. For other modules, an extension board for 24-pin cameras (0.5 mm pitch) and a flat cable with the contacts on opposite sides should turn the order around. Check with a multimeter that contact 1 of the camera reaches contact 1 of J14 before you connect anything.
+A module fits only if its contact 1 is at the micro-USB end while its contacts face the board. Many cables have 1 and 24 printed on them. For other modules, an extension board for 24-pin cameras (0.5 mm pitch) and a flat cable with the contacts on opposite sides should turn the order around. Check with a multimeter that contact 1 of the camera reaches contact 1 of J14 before you connect anything, and connect it only while the board is off.
 
 Apart from the direction, contacts 1 to 22 have the same meaning on the board and on an OV2640. Three contacts need care:
 
 | Contact | i96 | OV2640 | What to do |
 |---|---|---|---|
-| 10 | 1.8 V, off after a start | supply of the core, 1.24 to 1.36 V | leave it off |
+| 10 | 1.8 V while the camera is in use | supply of the core, 1.24 to 1.36 V | disconnect |
 | 23 | ground | data output Y1 | disconnect |
 | 24 | 2.8 V | data output Y0 | disconnect |
 
-The OV2640 has its own regulator for the core, so it may run without contact 10, but nobody tried. Otherwise it needs about 1.3 V from outside.
+The board cannot leave contact 10 without voltage, because the same supply feeds the camera pins of the processor. The OV2640 has its own regulator for the core, so it may run without contact 10, but nobody tried. Otherwise it needs about 1.3 V from outside.
 
-For a driver:
+#### Taking pictures
 
-- The camera pins of the processor work while the 1.8 V supply is off. The modem firmware switches that supply, and can only make 1.8 V or 2.8 V of it.
-- The 2.8 V for the camera comes on together with the 2.8 V of the 40-pin header.
-- The sensor is on `/dev/i2c-0`, together with the WiFi chip. An OV2640 has the address 0x30.
-- The manufacturer's driver for the camera port is [`rda_camera_8810.c`](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/tree/master/drivers/media/platform/rda) for Linux 3.10. It uses an interface (`soc_camera`) that Linux 6.18 no longer has.
-- Linux 6.18 has a driver for the OV2640, but none for the GC2035, which the camera in the manual of the board seems to use.
+    sudo cp /usr/local/share/i96-overlays/gc2035.dts /etc/i96-overlays/
+    sudo i96-overlay load /etc/i96-overlays/gc2035.dts
+    sudo apt install v4l-utils
+    v4l2-ctl --list-formats-ext --list-ctrls-menus
+    v4l2-ctl --set-fmt-video=width=640,height=480,pixelformat=YUYV --stream-mmap --stream-skip=10 --stream-count=1 --stream-to=picture.yuv
+
+The camera is `/dev/video0` if no webcam was there first. `dmesg` says `gc2035 0-003c: error -ENXIO: no answer` or `ov2640 0-0030: Product ID error` if the sensor does not react: then check the contacts.
+
+If pictures are missing or damaged, `v4l2-ctl --log-status; dmesg | tail` shows how many were good, too short, too long, lost or empty since the start of the recording. If all are empty, HREF has no contact. Please report what you find out with a real camera.
+
+- The GC2035 offers 1600x1200, 640x480, 320x240 and 160x120 in YUYV, and settings for brightness, white balance, mirrored pictures and a test picture. The OV2640 uses the driver that Linux has for it, in YUYV and RGB565.
+- For another sensor with an 8 bit parallel output, copy one of the examples and change it. The kernel also has drivers for the GC0308, OV2659, OV5640 and OV7740.
+- The pictures go to 20 MB of RAM that only the camera uses. That is enough for five pictures of 1600x1200.
+
+#### For developers
+
+- The supply `v_cam` feeds the camera pins of the processor, GPIO_B 10 to 23, and contact 10. Without it, the pins only seem to work while RESET is not low: its pull-up resistor then feeds all of them a little. The modem firmware switches the supply, and can only make 1.8 V or 2.8 V of it. Its setting is 1.8 V, so the signals of the processor should be 1.8 V too, while contact 11 gives the camera 2.8 V for its pins. Nobody has measured the levels.
+- The 2.8 V for the camera come on together with the 2.8 V of the 40-pin header.
+- The sensor is on `/dev/i2c-0`, together with the WiFi chip. An OV2640 has the address 0x30, a GC2035 0x3c.
+- The drivers `rda-camera` and `gc2035` replace those of the manufacturer for Linux 3.10, [`rda_camera_8810.c`](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/tree/master/drivers/media/platform/rda) and its table for the sensor. These use an interface (`soc_camera`) that Linux no longer has, and handed out damaged pictures as good ones.
 
 ### Swap
 

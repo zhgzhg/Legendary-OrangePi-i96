@@ -94,3 +94,8 @@ i96-0050-ARM-dts-rda8810pl-add-the-I2S-controller.patch
 i96-0051-usb-musb-rda-keep-trying-after-VBUS-errors.patch
 i96-0052-i2c-rda-support-empty-writes-and-report-a-missing-device-at-once.patch
 i96-0053-Bluetooth-hci-rda-send-voice-over-HCI.patch
+i96-0054-clk-rda8810-add-the-clock-gate-of-the-camera-port.patch
+i96-0055-misc-rda-mdsys-add-the-supply-of-the-camera-port-as-a-regulator.patch
+i96-0056-media-rda-add-a-driver-for-the-camera-port-of-the-RDA8810PL.patch
+i96-0057-media-i2c-add-a-driver-for-the-GalaxyCore-GC2035.patch
+i96-0058-ARM-dts-rda8810pl-add-the-camera-port.patch

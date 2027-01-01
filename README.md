@@ -289,8 +289,9 @@ source trees
 [OrangePiRDA_uboot](https://github.com/orangepi-xunlong/OrangePiRDA_uboot)).
 The files under `OrangePiRDA/linux-6.18/patches` are changes to the
 Linux kernel. All of these stay under those projects' GPL licenses
-(GPL-2.0 for the Linux kernel). The MIT license in `LICENSE` covers the
-rest of this repository.
+(GPL-2.0 for the Linux kernel). A few other files name their own license
+at the top, which then applies to them. The MIT license in `LICENSE`
+covers the rest of this repository.
 
 ## Credits
 
