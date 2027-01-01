@@ -104,3 +104,6 @@ i96-0060-hwmon-add-a-driver-for-the-RDA8810PL.patch
 i96-0061-ARM-dts-rda8810pl-add-the-temperature-and-voltage-sensors.patch
 i96-0062-ARM-show-the-CPU-frequency-in-proc-cpuinfo.patch
 i96-0063-ARM-dts-rda8810pl-slow-the-CPU-down-when-the-chip-gets-too-hot.patch
+i96-0064-net-rdaw80211-do-not-lose-commands-for-the-chip.patch
+i96-0065-net-rdaw80211-tell-the-chip-when-the-MAC-address-changes.patch
+i96-0066-net-rdaw80211-add-an-access-point.patch

@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 18:38:50 +0200
+Subject: [PATCH] net: rdaw80211: tell the chip when the MAC address changes
+
+The chip learned its address only when it started; a later change reached
+only the network interface. If the two differ, the WPA2 key exchange fails,
+because the keys are made from the address. NetworkManager changes the
+address while it searches, so a chip that started in such a moment could
+not connect any more. Compare them before every connection.
+---
+ .../rdaw80211/rdawlan/wland_cfg80211.c        |  4 ++++
+ .../wireless/rdaw80211/rdawlan/wland_dev.h    |  2 --
+ .../wireless/rdaw80211/rdawlan/wland_linux.c  | 24 ++-----------------
+ .../wireless/rdaw80211/rdawlan/wland_wid.c    | 22 +++++++++++++++++
+ .../wireless/rdaw80211/rdawlan/wland_wid.h    |  1 +
+ 5 files changed, 29 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+index 4ab23e3..ec3ed64 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+@@ -1262,6 +1262,10 @@ static s32 wland_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
+ 	}
+ 	cfg->in_waiting = false;
+ 
++	err = wland_sync_mac(ifp);
++	if (err < 0)
++		return err;
++
+ 	memset(profile, '\0', sizeof(struct wland_cfg80211_profile));
+ 	/*
+ 	 * cfg80211 passes no BSSID and no channel when userspace names only
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h
+index 0f8752a..4a584a9 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h
+@@ -691,7 +691,6 @@ struct wland_fw_info;
+  * @vif:             points to cfg80211 specific interface information.
+  * @ndev:            associated network device.
+  * @stats:           interface specific network statistics.
+- * @setmacaddr_work: worker object for setting mac address.
+  * @multicast_work:  worker object for multicast provisioning.
+  * @fws_desc:        interface specific firmware-signalling descriptor.
+  * @ifidx:           interface index in device firmware.
+@@ -707,7 +706,6 @@ struct wland_if {
+ 	struct wland_cfg80211_vif *vif;
+ 	struct net_device *ndev;
+ 	struct net_device_stats stats;
+-	struct work_struct setmacaddr_work;
+ 	struct work_struct multicast_work;
+ 	struct wland_mac_descriptor *fws_desc;
+ 	s32 ifidx;
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+index 682c88a..585cd25 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+@@ -172,25 +172,6 @@ static void _wland_set_multicast_list(struct work_struct *work)
+ 		WLAND_ERR("Setting failed,err:%d\n", err);
+ }
+ 
+-static void _wland_set_mac_address(struct work_struct *work)
+-{
+-	s32 err;
+-	struct wland_if *ifp =
+-		container_of(work, struct wland_if, setmacaddr_work);
+-
+-	WLAND_DBG(DEFAULT, TRACE, "Enter, idx=%d\n", ifp->bssidx);
+-
+-	err = wland_fil_iovar_data_set(ifp, "cur_etheraddr", ifp->mac_addr,
+-		ETH_ALEN);
+-	if (err < 0) {
+-		WLAND_ERR("Setting cur_etheraddr failed, %d\n", err);
+-	} else {
+-		WLAND_DBG(DEFAULT, TRACE, "MAC address updated to %pM\n",
+-			ifp->mac_addr);
+-		dev_addr_mod(ifp->ndev, 0, ifp->mac_addr, ETH_ALEN);
+-	}
+-}
+-
+ static int netdev_set_mac_address(struct net_device *ndev, void *addr)
+ {
+ 	struct wland_if *ifp = netdev_priv(ndev);
+@@ -200,7 +181,8 @@ static int netdev_set_mac_address(struct net_device *ndev, void *addr)
+ 
+ 	WLAND_DBG(DEFAULT, TRACE, "Enter %pM\n", sa->sa_data);
+ 
+-	schedule_work(&ifp->setmacaddr_work);
++	/* The chip gets it from wland_sync_mac() */
++	eth_hw_addr_set(ndev, sa->sa_data);
+ 	return 0;
+ }
+ 
+@@ -748,7 +730,6 @@ int netdev_attach(struct wland_if *ifp)
+ 		"%s: Rdamicro Host Driver(mac:%pM,ndevmtu:0x%x)\n", ndev->name,
+ 		ndev->dev_addr, ndev->mtu);
+ 
+-	INIT_WORK(&ifp->setmacaddr_work, _wland_set_mac_address);
+ 	INIT_WORK(&ifp->multicast_work, _wland_set_multicast_list);
+ 
+ 	ndev->priv_destructor = free_netdev;
+@@ -983,7 +964,6 @@ void wland_del_if(struct wland_private *drvr, s32 bssidx)
+ 		}
+ 
+ 		if (ifp->ndev->netdev_ops == &wland_netdev_ops_pri) {
+-			cancel_work_sync(&ifp->setmacaddr_work);
+ 			cancel_work_sync(&ifp->multicast_work);
+ 		}
+ 
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.c
+index 17f11c2..6204f87 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.c
+@@ -205,6 +205,28 @@ int wland_sendpkt(struct wland_if *ifp, struct sk_buff *pktbuf)
+ 	return wland_bus_txdata(drvr->bus_if, pktbuf);
+ }
+ 
++/*
++ * NetworkManager changes the address of the interface while it searches, and
++ * the chip learns its address only when it starts. Both must be the same when
++ * a connection or an access point starts: the keys are made from it.
++ */
++int wland_sync_mac(struct wland_if *ifp)
++{
++	struct wland_private *drvr = ifp->drvr;
++	int err;
++
++	if (ether_addr_equal(drvr->mac, ifp->ndev->dev_addr))
++		return 0;
++
++	ether_addr_copy(ifp->mac_addr, ifp->ndev->dev_addr);
++	err = wland_fil_set_cmd_data(ifp, WID_MAC_ADDR, ifp->mac_addr,
++		ETH_ALEN);
++	if (err < 0)
++		return err;
++	ether_addr_copy(drvr->mac, ifp->mac_addr);
++	return 0;
++}
++
+ /* setup chip */
+ int wland_preinit_cmds(struct wland_if *ifp)
+ {
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h
+index ba7293f..ab10e33 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h
+@@ -765,6 +765,7 @@ extern s32 wland_fil_set_mgmt_ie(struct wland_if *ifp, u8 * vndr_ie_buf,
+ 	u16 vndr_ie_len);
+ extern s32 wland_set_txrate(struct wland_if *ifp, u8 mbps);
+ extern int wland_dev_get_rssi(struct net_device *ndev, s16 * pRssi);
++extern int wland_sync_mac(struct wland_if *ifp);
+ extern s32 wland_disconnect_bss(struct wland_if *ifp,
+ 	struct wland_scb_val_le *scbval);
+ 

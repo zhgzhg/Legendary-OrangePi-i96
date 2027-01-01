@@ -1,0 +1,3580 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 18:38:51 +0200
+Subject: [PATCH] net: rdaw80211: add an access point
+
+The firmware in the ROM of the RDA5991G can only be a station or a member
+of an ad hoc network. An ad hoc network already sends beacons, answers
+searches and exchanges data with several stations. wland_ap_fw.S runs in
+the chip's RAM and adds what is missing for an access point: authentication
+and association, the addresses and marks in the frames, WPA2 keys, and
+frames kept for stations that sleep. It also repairs the timer list of the
+ROM, which froze the chip as soon as an ad hoc network started, and keeps
+packets of Linux that the ROM throws away when its memory is short.
+
+The receiver needs its own settings. As a station the vendor's patch turns
+the gain down when the other side is strong, and it stays down after the
+connection: an access point started then heard nothing at all. The vendor's
+packet detection threshold of 0 misses most of the short confirmations some
+stations send at 6 to 54 Mbit/s; with the chip's default of 7 a laptop at
+-40 dBm got 11.7 instead of 3.8 Mbit/s, a phone without that problem 7.9
+instead of 7.4. Both are set at the start and given back at the end.
+
+The driver loads that code when an access point starts and removes it
+afterwards. hostapd, wpa_supplicant and NetworkManager can use it. Possible
+are up to seven stations, 802.11b/g, without encryption or with WPA2 and
+AES; management frame protection is not possible.
+
+The vendor's functions for an access point, which never reached the chip,
+are removed, and so is AES-CMAC from the list of ciphers.
+---
+ .../net/wireless/rdaw80211/rdawlan/Makefile   |    2 +
+ .../net/wireless/rdaw80211/rdawlan/wland_ap.c |  815 ++++++++++++
+ .../net/wireless/rdaw80211/rdawlan/wland_ap.h |   68 +
+ .../wireless/rdaw80211/rdawlan/wland_ap_fw.S  | 1010 +++++++++++++++
+ .../wireless/rdaw80211/rdawlan/wland_ap_fw.h  |   77 ++
+ .../rdaw80211/rdawlan/wland_cfg80211.c        | 1152 +----------------
+ .../wireless/rdaw80211/rdawlan/wland_cmds.c   |  169 ---
+ .../wireless/rdaw80211/rdawlan/wland_dev.h    |    4 +
+ .../wireless/rdaw80211/rdawlan/wland_fweh.c   |    3 +
+ .../wireless/rdaw80211/rdawlan/wland_sdio.c   |    5 +
+ .../wireless/rdaw80211/rdawlan/wland_trap.c   |    5 +
+ .../wireless/rdaw80211/rdawlan/wland_wid.h    |    3 -
+ 12 files changed, 2029 insertions(+), 1284 deletions(-)
+ create mode 100644 drivers/net/wireless/rdaw80211/rdawlan/wland_ap.c
+ create mode 100644 drivers/net/wireless/rdaw80211/rdawlan/wland_ap.h
+ create mode 100644 drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.S
+ create mode 100644 drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.h
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/Makefile b/drivers/net/wireless/rdaw80211/rdawlan/Makefile
+index c0c8d1d..19cfe62 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/Makefile
++++ b/drivers/net/wireless/rdaw80211/rdawlan/Makefile
+@@ -18,5 +18,7 @@ rdawfmac-y := \
+ 	wland_linux.o \
+ 	wland_cfg80211.o \
+ 	wland_btcoex.o \
++	wland_ap.o \
++	wland_ap_fw.o \
+ 	wland_sdio.o \
+ 	wland_sdmmc.o
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_ap.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap.c
+new file mode 100644
+index 0000000..cbfdc85
+--- /dev/null
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap.c
+@@ -0,0 +1,815 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Access point for the RDA5991G.
++ *
++ * The firmware in the ROM of the chip can only be a station or a member of an
++ * ad hoc network. wland_ap_fw.S adds the access point: it runs in the chip's
++ * RAM, answers the stations that join and encrypts their frames. This file
++ * loads it, starts the network, sets the keys and reports the stations to
++ * cfg80211, so that hostapd, wpa_supplicant and NetworkManager can use it.
++ *
++ * Possible are up to seven stations, 802.11b/g, without encryption or with
++ * WPA2 and AES (CCMP).
++ */
++#include <linuxver.h>
++#include <linux_osl.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/ieee80211.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/unaligned.h>
++#include <net/cfg80211.h>
++
++#include <wland_defs.h>
++#include <wland_utils.h>
++#include <wland_fweh.h>
++#include <wland_dev.h>
++#include <wland_dbg.h>
++#include <wland_wid.h>
++#include <wland_bus.h>
++#include <wland_cfg80211.h>
++#include "wland_ap.h"
++
++/* The chip's unit that replaces words of the ROM, 32 places. */
++#define PATCH_ENABLE		0x20040000
++#define PATCH_VENDOR		15	/* places the vendor's patches use */
++
++#define CHIP_BEACONS		0x00101bb4	/* number of beacons sent */
++#define CHIP_BSS_TYPE		0x00109f48	/* the highest byte */
++#define BSS_TYPE_IBSS		2
++#define CHIP_STATE		0x00109b6c	/* the second byte */
++#define STATE_SCAN		3
++#define CHIP_CAP_ROM		0x0001eb48	/* instruction with the capabilities */
++#define CAP_PRIVACY		0x10
++
++/*
++ * Two registers of the receiver: 23h is the gain, 25h the threshold from which
++ * on it takes a signal for a packet. As a station the vendor's patch changes
++ * both with the strength of the other side and keeps the pair in CHIP_RX.
++ */
++#define CHIP_RX			0x00110170
++#define RX_GAIN			0x23
++#define RX_THRESHOLD		0x25
++#define RX_STATION		0x1600	/* where the vendor's patch starts */
++#define RX_AP			0x1607
++
++#define WATCH_SECONDS		10
++#define STATION_TIMEOUT		300
++
++/* wland_ap_fw.S */
++extern const u32 wland_ap_fw_start[], wland_ap_fw_hooks[], wland_ap_fw_end[];
++
++static u32 patch_from(int i)
++{
++	return i < 8 ? 0x20040004 + 4 * i :
++	       i < 16 ? 0x20040100 + 4 * (i - 8) : 0x20040140 + 4 * (i - 16);
++}
++
++static u32 patch_to(int i)
++{
++	return i < 8 ? 0x20040024 + 4 * i :
++	       i < 16 ? 0x20040120 + 4 * (i - 8) : 0x20040180 + 4 * (i - 16);
++}
++
++static int chip_read(struct wland_if *ifp, u32 addr, u32 *val)
++{
++	int ret = wland_fil_set_cmd_data(ifp, WID_MEMORY_ADDRESS, &addr, 4);
++
++	*val = 0;
++	if (ret >= 0)
++		ret = wland_fil_get_cmd_data(ifp, WID_MEMORY_ACCESS_32BIT, val, 4);
++	return ret < 0 ? ret : 0;
++}
++
++static int chip_poke(struct wland_if *ifp, u32 addr, u32 val)
++{
++	const u32 w[1][2] = { { addr, val } };
++	int ret = wland_chip_write(ifp->drvr, w, 1);
++
++	return ret < 0 ? ret : 0;
++}
++
++static int set_wid(struct wland_if *ifp, u16 wid, const void *data, u16 len)
++{
++	u8 buf[IEEE80211_MAX_SSID_LEN];
++	int ret;
++
++	memcpy(buf, data, len);
++	ret = wland_fil_set_cmd_data(ifp, wid, buf, len);
++	return ret < 0 ? ret : 0;
++}
++
++static int set_wid8(struct wland_if *ifp, u16 wid, u8 val)
++{
++	return set_wid(ifp, wid, &val, 1);
++}
++
++static int set_wid32(struct wland_if *ifp, u16 wid, u32 val)
++{
++	__le32 v = cpu_to_le32(val);
++
++	return set_wid(ifp, wid, &v, 4);
++}
++
++static int set_wid16(struct wland_if *ifp, u16 wid, u16 val)
++{
++	__le16 v = cpu_to_le16(val);
++
++	return set_wid(ifp, wid, &v, 2);
++}
++
++/*
++ * With a strong access point the vendor's patch turns the gain down, and it
++ * stays like that after the connection: our own access point would hear
++ * nothing. Full gain then, and the chip's default threshold: with the vendor's
++ * 0 the receiver misses most of the short confirmations some stations send at
++ * 6 to 54 Mbit/s, and everything is sent again and again.
++ */
++static int ap_receiver(struct wland_if *ifp, u32 val)
++{
++	int ret = chip_poke(ifp, CHIP_RX, val);
++
++	if (!ret)
++		ret = set_wid8(ifp, WID_PHY_ACTIVE_REG, RX_GAIN);
++	if (!ret)
++		ret = set_wid8(ifp, WID_PHY_ACTIVE_REG_VAL, val >> 8);
++	if (!ret)
++		ret = set_wid8(ifp, WID_PHY_ACTIVE_REG, RX_THRESHOLD);
++	if (!ret)
++		ret = set_wid8(ifp, WID_PHY_ACTIVE_REG_VAL, val & 0xff);
++	return ret;
++}
++
++/* Gives a command to the code in the chip and waits until it is done. */
++static int ap_command(struct wland_ap *ap, u32 cmd, u32 arg, const void *data,
++		      size_t len, const u8 *key)
++{
++	u32 (*w)[2], val, n = 0;
++	int ret, i;
++
++	w = kmalloc_array(len / 4 + 1 + 4 + 2, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++
++	for (i = 0; i < len; i += 4, n++) {
++		u8 b[4] = { 0 };
++
++		memcpy(b, data + i, min_t(size_t, 4, len - i));
++		w[n][0] = AP_BOX + AP_BOX_DATA + i;
++		w[n][1] = get_unaligned_le32(b);
++	}
++	for (i = 0; key && i < WLAN_KEY_LEN_CCMP; i += 4, n++) {
++		w[n][0] = AP_BOX + AP_BOX_KEY + i;
++		w[n][1] = get_unaligned_le32(key + i);
++	}
++	w[n][0] = AP_BOX + AP_BOX_ARG;
++	w[n++][1] = arg;
++	w[n][0] = AP_BOX;
++	w[n++][1] = cmd;
++
++	ret = wland_chip_write(ap->ifp->drvr, w, n);
++	kfree_sensitive(w);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < 50; i++) {
++		ret = chip_read(ap->ifp, AP_BOX, &val);
++		if (ret)
++			return ret;
++		if (!val)
++			return 0;
++		usleep_range(500, 1000);
++	}
++	netdev_err(ap->ifp->ndev, "access point: command %u was not done\n", cmd);
++	return -ETIMEDOUT;
++}
++
++static int ap_load(struct wland_ap *ap, const u8 *rsn)
++{
++	u32 code = wland_ap_fw_end - wland_ap_fw_start;
++	u32 hooks = (wland_ap_fw_end - wland_ap_fw_hooks) / 2;
++	u32 table = AP_CODE + 4 * (wland_ap_fw_hooks - wland_ap_fw_start);
++	u32 (*w)[2], n = 0, i;
++	u8 data[AP_DATA_SIZE] = { 0 };
++	int ret;
++
++	BUILD_BUG_ON(AP_LIST + 16 * AP_LIST_MAX > AP_RSN);
++	BUILD_BUG_ON(AP_STA + AP_STATIONS * AP_STA_SIZE > AP_LIST);
++	if (WARN_ON(AP_CODE + 4 * code > AP_CODE_END ||
++		    PATCH_VENDOR + hooks > 32))
++		return -EINVAL;
++
++	w = kvmalloc_array(code + (AP_DATA_SIZE + AP_HOST_SIZE) / 4 +
++			   2 * hooks + 3, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++
++	/* No hook may lead into code that is only half there. */
++	w[n][0] = PATCH_ENABLE;
++	w[n++][1] = BIT(PATCH_VENDOR) - 1;
++
++	for (i = 0; i < code; i++, n++) {
++		w[n][0] = AP_CODE + 4 * i;
++		w[n][1] = wland_ap_fw_start[i];
++		if (ap->secure && i && wland_ap_fw_start[i - 1] == CHIP_CAP_ROM)
++			w[n][1] |= CAP_PRIVACY;
++	}
++
++	put_unaligned_le32(ap->secure, data + AP_SECURE);
++	if (rsn)
++		memcpy(data + AP_RSN, rsn, rsn[1] + 2);
++	for (i = 0; i < AP_DATA_SIZE; i += 4, n++) {
++		w[n][0] = AP_DATA + i;
++		w[n][1] = get_unaligned_le32(data + i);
++	}
++	for (i = 0; i < AP_HOST_SIZE; i += 4, n++) {
++		w[n][0] = AP_HOST + i;
++		w[n][1] = 0;
++	}
++	w[n][0] = AP_BOX;
++	w[n++][1] = 0;
++
++	for (i = 0; i < hooks; i++) {
++		w[n][0] = patch_from(PATCH_VENDOR + i);
++		w[n++][1] = wland_ap_fw_hooks[2 * i];
++		w[n][0] = patch_to(PATCH_VENDOR + i);
++		w[n++][1] = table + 8 * i + 4;
++	}
++	w[n][0] = PATCH_ENABLE;
++	w[n++][1] = GENMASK(PATCH_VENDOR + hooks - 1, 0);
++
++	ret = wland_chip_write(ap->ifp->drvr, w, n);
++	kvfree(w);
++	return ret < 0 ? ret : 0;
++}
++
++/* Back to the firmware as the vendor made it, as a station. */
++static void ap_unload(struct wland_ap *ap)
++{
++	struct wland_if *ifp = ap->ifp;
++	u32 hooks = (wland_ap_fw_end - wland_ap_fw_hooks) / 2;
++
++	set_wid8(ifp, WID_BSS_TYPE, 0);
++	/*
++	 * The last hook first: our code may still hold a packet that waits for
++	 * memory, and the chip takes no other one before that is solved.
++	 */
++	chip_poke(ifp, PATCH_ENABLE, GENMASK(PATCH_VENDOR + hooks - 2, 0));
++	chip_poke(ifp, PATCH_ENABLE, BIT(PATCH_VENDOR) - 1);
++	ap_receiver(ifp, RX_STATION);
++	set_wid8(ifp, WID_POWER_SAVE, 0x30);
++#ifdef WLAND_POWER_MANAGER
++	if (ifp->drvr->sleep_flags & WLAND_SLEEP_ENABLE)
++		set_wid8(ifp, WID_POWER_MANAGEMENT, MAX_FAST_PS);
++	if (ifp->drvr->sleep_flags & WLAND_SLEEP_PREASSO)
++		set_wid32(ifp, WID_PREASSO_SLEEP, WIFI_PREASSO_SLEEP);
++#endif
++}
++
++static struct wland_ap_sta *ap_find(struct wland_ap *ap, const u8 *addr)
++{
++	int i;
++
++	for (i = 0; i < AP_STATIONS; i++)
++		if (ap->sta[i].used && ether_addr_equal(ap->sta[i].addr, addr))
++			return &ap->sta[i];
++	return NULL;
++}
++
++static bool ap_forget(struct wland_ap *ap, const u8 *addr)
++{
++	struct wland_ap_sta *sta;
++
++	spin_lock_bh(&ap->lock);
++	sta = ap_find(ap, addr);
++	if (sta) {
++		sta->used = false;
++		ap->generation++;
++	}
++	spin_unlock_bh(&ap->lock);
++	return sta;
++}
++
++/* Removes stations that have been silent for too long. */
++static void ap_watch(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct wland_ap *ap = container_of(work, struct wland_ap, watch.work);
++	u32 now, seen, w0, w1;
++	bool any = false;
++	u8 addr[8];
++	int i;
++
++	if (!ap->running)
++		return;
++	/* Ask the chip only if Linux has not heard of a station for long. */
++	for (i = 0; i < AP_STATIONS; i++)
++		any |= READ_ONCE(ap->sta[i].used) &&
++		       time_after(jiffies, READ_ONCE(ap->sta[i].heard) +
++				  ap->timeout * HZ);
++	for (i = 0; any && i < AP_STATIONS; i++) {
++		u32 at = AP_DATA + AP_STA + i * AP_STA_SIZE;
++
++		if (chip_read(ap->ifp, at, &w0) ||
++		    chip_read(ap->ifp, at + 4, &w1) ||
++		    chip_read(ap->ifp, at + AP_STA_SEEN, &seen) ||
++		    chip_read(ap->ifp, CHIP_BEACONS, &now))
++			break;
++		if (!(w1 >> 16 & AP_STA_JOINED) ||
++		    (now - seen) / 10 < ap->timeout)
++			continue;
++		put_unaligned_le32(w0, addr);
++		put_unaligned_le32(w1, addr + 4);
++		ap_command(ap, AP_CMD_DROP, IEEE80211_STYPE_DEAUTH |
++			   WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY << 16,
++			   addr, ETH_ALEN, NULL);
++		if (ap_forget(ap, addr))
++			cfg80211_del_sta(ap->ifp->ndev, addr, GFP_KERNEL);
++	}
++	wiphy_delayed_work_queue(wiphy, &ap->watch, WATCH_SECONDS * HZ);
++}
++
++/*
++ * A message of the chip in the format of a search result: 9 bytes, then a
++ * management frame. Our code in the chip sends the frames of stations that
++ * join or leave this way.
++ */
++bool wland_ap_rx_mgmt(struct wland_private *drvr, const u8 *msg, u32 len)
++{
++	struct wland_ap *ap = &drvr->ap;
++	struct ieee80211_mgmt *mgmt;
++	struct wland_ap_sta *sta;
++	struct station_info *sinfo;
++	const u8 *ies;
++	int i;
++
++	if (!ap->running || len < 9 + 26)
++		return false;
++	switch (msg[9]) {
++	case IEEE80211_STYPE_ASSOC_REQ:
++	case IEEE80211_STYPE_REASSOC_REQ:
++	case IEEE80211_STYPE_DISASSOC:
++	case IEEE80211_STYPE_DEAUTH:
++		break;
++	default:
++		return false;
++	}
++	len = min_t(u32, get_unaligned_le16(msg + 6) - 1, len - 9);
++	if (len < 26)
++		return true;
++
++	/* In the message the frame starts at an odd address. */
++	mgmt = kmemdup(msg + 9, len, GFP_KERNEL);
++	sinfo = kzalloc(sizeof(*sinfo), GFP_KERNEL);
++	if (!mgmt || !sinfo)
++		goto out;
++
++	if (ieee80211_is_deauth(mgmt->frame_control) ||
++	    ieee80211_is_disassoc(mgmt->frame_control)) {
++		if (ap_forget(ap, mgmt->sa))
++			cfg80211_del_sta(ap->ifp->ndev, mgmt->sa, GFP_KERNEL);
++		goto out;
++	}
++	ies = ieee80211_is_assoc_req(mgmt->frame_control) ?
++	      mgmt->u.assoc_req.variable : mgmt->u.reassoc_req.variable;
++	if ((u8 *)mgmt + len < ies)
++		goto out;
++
++	spin_lock_bh(&ap->lock);
++	sta = ap_find(ap, mgmt->sa);
++	for (i = 0; !sta && i < AP_STATIONS; i++)
++		if (!ap->sta[i].used)
++			sta = &ap->sta[i];
++	if (sta) {
++		memset(sta, 0, sizeof(*sta));
++		ether_addr_copy(sta->addr, mgmt->sa);
++		sta->since = jiffies;
++		sta->heard = jiffies;
++		sta->used = true;
++	}
++	sinfo->generation = ++ap->generation;
++	spin_unlock_bh(&ap->lock);
++
++	if (sta) {
++		sinfo->assoc_req_ies = ies;
++		sinfo->assoc_req_ies_len = (u8 *)mgmt + len - ies;
++		cfg80211_new_sta(ap->ifp->ndev, mgmt->sa, sinfo, GFP_KERNEL);
++	}
++out:
++	kfree(sinfo);
++	kfree(mgmt);
++	return true;
++}
++
++/*
++ * A received data frame, after eth_type_trans(). Frames between two stations
++ * have to be sent out again here.
++ */
++bool wland_ap_rx(struct wland_if *ifp, struct sk_buff *skb)
++{
++	struct wland_ap *ap = &ifp->drvr->ap;
++	const struct ethhdr *eth = eth_hdr(skb);
++	bool forward = false, keep = true;
++	struct wland_ap_sta *sta;
++	struct sk_buff *out;
++
++	if (!ap->running)
++		return false;
++
++	spin_lock_bh(&ap->lock);
++	sta = ap_find(ap, eth->h_source);
++	if (sta) {
++		sta->heard = jiffies;
++		sta->rx_packets++;
++		sta->rx_bytes += skb->len;
++		if (skb->protocol == htons(ETH_P_PAE) || ap->isolate) {
++			keep = is_multicast_ether_addr(eth->h_dest) ||
++			       ether_addr_equal(eth->h_dest, ifp->ndev->dev_addr);
++		} else if (is_multicast_ether_addr(eth->h_dest)) {
++			forward = true;
++		} else if (ap_find(ap, eth->h_dest)) {
++			forward = true;
++			keep = false;
++		}
++	}
++	spin_unlock_bh(&ap->lock);
++
++	if (!sta) {
++		dev_kfree_skb_any(skb);
++		return true;
++	}
++	if (forward) {
++		out = keep ? skb_copy_expand(skb, ifp->drvr->hdrlen + ETH_HLEN,
++					     0, GFP_ATOMIC) : skb;
++		if (out) {
++			skb_push(out, ETH_HLEN);
++			skb_reset_mac_header(out);
++			skb_reset_network_header(out);
++			out->pkt_type = PACKET_OTHERHOST;
++			dev_queue_xmit(out);
++		}
++		if (!keep)
++			return true;
++	}
++	if (!keep) {
++		dev_kfree_skb_any(skb);
++		return true;
++	}
++	return false;
++}
++
++/* WPA2 with AES only: the code in the chip knows no other cipher. */
++static const u8 *ap_rsn(struct net_device *ndev,
++			const struct cfg80211_ap_settings *s)
++{
++	const struct cfg80211_crypto_settings *c = &s->crypto;
++	const u8 *rsn;
++	int i;
++
++	rsn = cfg80211_find_ie(WLAN_EID_RSN, s->beacon.tail, s->beacon.tail_len);
++	if (!rsn || rsn[1] + 2 > AP_RSN_MAX ||
++	    c->cipher_group != WLAN_CIPHER_SUITE_CCMP)
++		goto no;
++	for (i = 0; i < c->n_ciphers_pairwise; i++)
++		if (c->ciphers_pairwise[i] != WLAN_CIPHER_SUITE_CCMP)
++			goto no;
++	return rsn;
++no:
++	netdev_err(ndev, "access point: only WPA2 with AES (CCMP) is possible\n");
++	return NULL;
++}
++
++/* The chip does not start a network while it searches. Linux may have
++ * forgotten a search that the chip still does.
++ */
++static int ap_end_scan(struct wland_if *ifp)
++{
++	struct wland_cfg80211_info *cfg = ifp->drvr->config;
++	u32 val;
++	int ret, i;
++
++	if (test_bit(SCAN_STATUS_BUSY, &cfg->scan_status))
++		wland_abort_scanning(cfg);
++	for (i = 0; i < 60; i++) {
++		ret = chip_read(ifp, CHIP_STATE, &val);
++		if (ret)
++			return ret;
++		if ((val >> 8 & 0xff) != STATE_SCAN)
++			return 0;
++		msleep(50);
++	}
++	return -EBUSY;
++}
++
++int wland_ap_start(struct wiphy *wiphy, struct net_device *ndev,
++		   struct cfg80211_ap_settings *s)
++{
++	static const u8 events[4] = { 0x00, 0xf8, 0x00, 0x80 };
++	struct wland_if *ifp = netdev_priv(ndev);
++	struct wland_ap *ap = &ifp->drvr->ap;
++	struct ieee80211_channel *chan = s->chandef.chan;
++	const u8 *rsn = NULL;
++	u32 val, before;
++	int ret, i;
++
++	if (!wland_ap_possible(ifp->drvr))
++		return -EOPNOTSUPP;
++	if (s->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE ||
++	    !chan || chan->band != NL80211_BAND_2GHZ || !s->ssid_len ||
++	    s->ssid_len > IEEE80211_MAX_SSID_LEN)
++		return -EOPNOTSUPP;
++	if (s->privacy) {
++		rsn = ap_rsn(ndev, s);
++		if (!rsn)
++			return -EOPNOTSUPP;
++	}
++
++	ap->ifp = ifp;
++	ap->secure = rsn;
++	ap->timeout = s->inactivity_timeout > 0 ? s->inactivity_timeout :
++						  STATION_TIMEOUT;
++	spin_lock_bh(&ap->lock);
++	memset(ap->sta, 0, sizeof(ap->sta));
++	spin_unlock_bh(&ap->lock);
++
++	ret = ap_end_scan(ifp);
++	if (!ret)
++		ret = wland_sync_mac(ifp);
++	if (!ret)
++		ret = ap_load(ap, rsn);
++	if (!ret)
++		ret = set_wid8(ifp, WID_POWER_MANAGEMENT, 0);
++	if (!ret)
++		ret = set_wid8(ifp, WID_POWER_SAVE, 0);
++	if (!ret)
++		ret = set_wid32(ifp, WID_PREASSO_SLEEP, 0);
++	if (!ret)	/* our code sets the keys, not the firmware */
++		ret = set_wid8(ifp, WID_802_11I_MODE, 0);
++	if (!ret)
++		ret = set_wid8(ifp, WID_AUTH_TYPE, 1);
++	if (!ret)
++		ret = set_wid8(ifp, WID_CURRENT_CHANNEL,
++			       ieee80211_frequency_to_channel(chan->center_freq));
++	if (!ret)	/* or the one of the last network would stay */
++		ret = set_wid16(ifp, WID_BEACON_INTERVAL, s->beacon_interval);
++	if (!ret)
++		ret = ap_receiver(ifp, RX_AP);
++	if (!ret)
++		ret = set_wid(ifp, WID_NETWORK_EVENT_EN, events, 4);
++	if (!ret)
++		ret = set_wid8(ifp, WID_BSS_TYPE, 1);
++	if (!ret)
++		ret = chip_read(ifp, CHIP_BSS_TYPE, &val);
++	if (!ret && val >> 24 != BSS_TYPE_IBSS)
++		ret = -EIO;
++	if (!ret)
++		ret = chip_read(ifp, CHIP_BEACONS, &before);
++	ap->running = true;
++	if (!ret)
++		ret = set_wid(ifp, WID_SSID, s->ssid, s->ssid_len);
++
++	/* It works when beacons go out. */
++	for (i = 0; !ret && i < 20; i++) {
++		msleep(50);
++		ret = chip_read(ifp, CHIP_BEACONS, &val);
++		if (!ret && val != before)
++			break;
++	}
++	if (!ret && i == 20)
++		ret = -ETIMEDOUT;
++	if (ret) {
++		netdev_err(ndev, "access point: did not start (%d)\n", ret);
++		ap->running = false;
++		ap_unload(ap);
++		return ret;
++	}
++
++	netif_carrier_on(ndev);
++	netif_wake_queue(ndev);
++	wiphy_delayed_work_queue(wiphy, &ap->watch, WATCH_SECONDS * HZ);
++	return 0;
++}
++
++int wland_ap_stop(struct wiphy *wiphy, struct net_device *ndev,
++		  unsigned int link_id)
++{
++	struct wland_if *ifp = netdev_priv(ndev);
++	struct wland_ap *ap = &ifp->drvr->ap;
++	struct station_del_parameters all = {
++		.subtype = IEEE80211_STYPE_DEAUTH >> 4,
++		.reason_code = WLAN_REASON_DEAUTH_LEAVING,
++	};
++
++	if (!ap->running)
++		return 0;
++	wiphy_delayed_work_cancel(wiphy, &ap->watch);
++	netif_carrier_off(ndev);
++	wland_ap_del_station(wiphy, ndev, &all);
++	msleep(20);
++	ap->running = false;
++	ap_unload(ap);
++	return 0;
++}
++
++/* The beacon only carries what wland_ap_start() gave it. */
++int wland_ap_change_beacon(struct wiphy *wiphy, struct net_device *ndev,
++			   struct cfg80211_ap_update *update)
++{
++	return 0;
++}
++
++int wland_ap_change_bss(struct wiphy *wiphy, struct net_device *ndev,
++			struct bss_parameters *params)
++{
++	struct wland_if *ifp = netdev_priv(ndev);
++
++	if (params->ap_isolate >= 0)
++		ifp->drvr->ap.isolate = params->ap_isolate;
++	return 0;
++}
++
++int wland_ap_add_key(struct wland_if *ifp, u8 idx, bool pairwise,
++		     const u8 *addr, struct key_params *params)
++{
++	struct wland_ap *ap = &ifp->drvr->ap;
++
++	if (!ap->running)
++		return -ENOTCONN;
++	if (params->cipher != WLAN_CIPHER_SUITE_CCMP ||
++	    params->key_len != WLAN_KEY_LEN_CCMP)
++		return -EOPNOTSUPP;
++	if (pairwise && addr)
++		return ap_command(ap, AP_CMD_KEY, 0, addr, ETH_ALEN, params->key);
++	if (addr || idx < 1 || idx > 3)
++		return -EINVAL;
++	return ap_command(ap, AP_CMD_GROUP, idx, NULL, 0, params->key);
++}
++
++int wland_ap_del_key(struct wland_if *ifp, u8 idx, bool pairwise,
++		     const u8 *addr)
++{
++	struct wland_ap *ap = &ifp->drvr->ap;
++
++	if (!ap->running || !pairwise || !addr)
++		return 0;
++	return ap_command(ap, AP_CMD_NOKEY, 0, addr, ETH_ALEN, NULL);
++}
++
++int wland_ap_del_station(struct wiphy *wiphy, struct net_device *ndev,
++			 struct station_del_parameters *params)
++{
++	struct wland_if *ifp = netdev_priv(ndev);
++	struct wland_ap *ap = &ifp->drvr->ap;
++	u32 arg = params->subtype << 4 | params->reason_code << 16;
++	const u8 *mac = params->mac;
++	u8 addr[ETH_ALEN];
++	int i, ret;
++
++	if (!ap->running)
++		return 0;
++	if (mac && is_broadcast_ether_addr(mac))
++		mac = NULL;
++	ret = mac ? -ENOENT : 0;
++	for (i = 0; i < AP_STATIONS; i++) {
++		spin_lock_bh(&ap->lock);
++		ether_addr_copy(addr, ap->sta[i].addr);
++		if (!ap->sta[i].used ||
++		    (mac && !ether_addr_equal(addr, mac))) {
++			spin_unlock_bh(&ap->lock);
++			continue;
++		}
++		spin_unlock_bh(&ap->lock);
++		ret = ap_command(ap, AP_CMD_DROP, arg, addr, ETH_ALEN, NULL);
++		if (ap_forget(ap, addr))
++			cfg80211_del_sta(ndev, addr, GFP_KERNEL);
++	}
++	return ret;
++}
++
++/* The chip only lets data through when the station has its key. */
++int wland_ap_change_station(struct wiphy *wiphy, struct net_device *ndev,
++			    const u8 *mac, struct station_parameters *params)
++{
++	struct wland_if *ifp = netdev_priv(ndev);
++	struct wland_ap *ap = &ifp->drvr->ap;
++	struct wland_ap_sta *sta;
++
++	spin_lock_bh(&ap->lock);
++	sta = ap->running ? ap_find(ap, mac) : NULL;
++	spin_unlock_bh(&ap->lock);
++	if (!sta)
++		return -ENOENT;
++	return cfg80211_check_station_change(wiphy, params,
++					     CFG80211_STA_AP_CLIENT);
++}
++
++static int ap_fill(struct wland_ap *ap, int i, u8 *mac,
++		   struct station_info *sinfo)
++{
++	struct wland_ap_sta sta;
++	u32 now, w0, w1, seen, signal;
++	u8 addr[8];
++	int k;
++
++	spin_lock_bh(&ap->lock);
++	sta = ap->sta[i];
++	sinfo->generation = ap->generation;
++	spin_unlock_bh(&ap->lock);
++	if (!sta.used)
++		return -ENOENT;
++	if (mac)
++		ether_addr_copy(mac, sta.addr);
++
++	sinfo->connected_time = (jiffies - sta.since) / HZ;
++	sinfo->rx_packets = sta.rx_packets;
++	sinfo->rx_bytes = sta.rx_bytes;
++	sinfo->filled = BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
++			BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
++			BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
++
++	for (k = 0; k < AP_STATIONS; k++) {
++		u32 at = AP_DATA + AP_STA + k * AP_STA_SIZE;
++
++		if (chip_read(ap->ifp, at, &w0) ||
++		    chip_read(ap->ifp, at + 4, &w1))
++			break;
++		put_unaligned_le32(w0, addr);
++		put_unaligned_le32(w1, addr + 4);
++		if (!ether_addr_equal(addr, sta.addr))
++			continue;
++		if (chip_read(ap->ifp, at + AP_STA_SEEN, &seen) ||
++		    chip_read(ap->ifp, CHIP_BEACONS, &now))
++			break;
++		sinfo->inactive_time = (now - seen) * 100;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
++		if (!chip_read(ap->ifp, at + AP_STA_SIGNAL, &signal) && signal) {
++			sinfo->signal = (s8)signal;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++		}
++		break;
++	}
++	return 0;
++}
++
++int wland_ap_get_station(struct wland_if *ifp, const u8 *mac,
++			 struct station_info *sinfo)
++{
++	struct wland_ap *ap = &ifp->drvr->ap;
++	struct wland_ap_sta *sta;
++	int i = -1;
++
++	spin_lock_bh(&ap->lock);
++	sta = ap->running ? ap_find(ap, mac) : NULL;
++	if (sta)
++		i = sta - ap->sta;
++	spin_unlock_bh(&ap->lock);
++	return i < 0 ? -ENOENT : ap_fill(ap, i, NULL, sinfo);
++}
++
++int wland_ap_dump_station(struct wiphy *wiphy, struct net_device *ndev,
++			  int idx, u8 *mac, struct station_info *sinfo)
++{
++	struct wland_if *ifp = netdev_priv(ndev);
++	struct wland_ap *ap = &ifp->drvr->ap;
++	int i;
++
++	if (!ap->running)
++		return -ENOENT;
++	for (i = 0; i < AP_STATIONS; i++)
++		if (READ_ONCE(ap->sta[i].used) && !idx--)
++			return ap_fill(ap, i, mac, sinfo);
++	return -ENOENT;
++}
++
++int wland_ap_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
++		     struct cfg80211_mgmt_tx_params *params, u64 *cookie)
++{
++	struct wland_if *ifp = netdev_priv(wdev->netdev);
++	struct wland_ap *ap = &ifp->drvr->ap;
++	int ret;
++
++	if (!ap->running)
++		return -EOPNOTSUPP;
++	if (params->len < 24 || params->len > AP_SEND_MAX)
++		return -EINVAL;
++	ret = ap_command(ap, AP_CMD_SEND, params->len, params->buf,
++			 params->len, NULL);
++	if (ret)
++		return ret;
++	*cookie = ++ap->cookie;
++	if (!params->dont_wait_for_ack)
++		cfg80211_mgmt_tx_status(wdev, *cookie, params->buf, params->len,
++					true, GFP_KERNEL);
++	return 0;
++}
++
++bool wland_ap_possible(struct wland_private *drvr)
++{
++	return drvr->bus_if->chip == WLAND_VER_91_G;
++}
++
++void wland_ap_init(struct wland_private *drvr)
++{
++	spin_lock_init(&drvr->ap.lock);
++	wiphy_delayed_work_init(&drvr->ap.watch, ap_watch);
++}
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_ap.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap.h
+new file mode 100644
+index 0000000..fea7e2e
+--- /dev/null
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Access point for the RDA5991G, see wland_ap.c. */
++#ifndef _WLAND_AP_H_
++#define _WLAND_AP_H_
++
++#include <net/cfg80211.h>
++#include "wland_ap_fw.h"
++
++struct wland_if;
++struct wland_private;
++
++struct wland_ap_sta {
++	u8 addr[ETH_ALEN];
++	bool used;
++	unsigned long since;
++	unsigned long heard;	/* last data frame */
++	u64 rx_bytes;
++	u32 rx_packets;
++};
++
++struct wland_ap {
++	struct wland_if *ifp;
++	spinlock_t lock;		/* sta, generation */
++	struct wland_ap_sta sta[AP_STATIONS];
++	int generation;
++	bool running;
++	bool secure;
++	bool isolate;			/* stations do not reach each other */
++	unsigned int timeout;		/* seconds without a sign of life */
++	struct wiphy_delayed_work watch;
++	u64 cookie;
++};
++
++void wland_ap_init(struct wland_private *drvr);
++bool wland_ap_possible(struct wland_private *drvr);
++
++/* For the SDIO thread: both return true if the frame is done with. */
++bool wland_ap_rx_mgmt(struct wland_private *drvr, const u8 *msg, u32 len);
++bool wland_ap_rx(struct wland_if *ifp, struct sk_buff *skb);
++
++/* cfg80211 operations, called with the wiphy locked. */
++int wland_ap_start(struct wiphy *wiphy, struct net_device *ndev,
++		   struct cfg80211_ap_settings *settings);
++int wland_ap_stop(struct wiphy *wiphy, struct net_device *ndev,
++		  unsigned int link_id);
++int wland_ap_change_beacon(struct wiphy *wiphy, struct net_device *ndev,
++			   struct cfg80211_ap_update *update);
++int wland_ap_change_bss(struct wiphy *wiphy, struct net_device *ndev,
++			struct bss_parameters *params);
++int wland_ap_add_key(struct wland_if *ifp, u8 idx, bool pairwise,
++		     const u8 *addr, struct key_params *params);
++int wland_ap_del_key(struct wland_if *ifp, u8 idx, bool pairwise,
++		     const u8 *addr);
++int wland_ap_del_station(struct wiphy *wiphy, struct net_device *ndev,
++			 struct station_del_parameters *params);
++int wland_ap_change_station(struct wiphy *wiphy, struct net_device *ndev,
++			    const u8 *mac, struct station_parameters *params);
++int wland_ap_get_station(struct wland_if *ifp, const u8 *mac,
++			 struct station_info *sinfo);
++int wland_ap_dump_station(struct wiphy *wiphy, struct net_device *ndev,
++			  int idx, u8 *mac, struct station_info *sinfo);
++int wland_ap_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
++		     struct cfg80211_mgmt_tx_params *params, u64 *cookie);
++
++/* wland_trap.c: pairs of address and word for the memory of the chip */
++int wland_chip_write(struct wland_private *drvr, const u32 (*data)[2], u32 num);
++
++#endif /* _WLAND_AP_H_ */
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.S b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.S
+new file mode 100644
+index 0000000..541bfc3
+--- /dev/null
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.S
+@@ -0,0 +1,1010 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Access point code for the processor inside the RDA5991G.
++ *
++ * The firmware in the ROM of this chip knows two roles: station, and member
++ * of an ad hoc network. An ad hoc network already sends beacons, answers
++ * searches and exchanges data with many stations. This code runs in the
++ * chip's RAM and adds what is missing for an access point: authentication
++ * and association, the addresses and marks in the frames, frames kept for
++ * stations that sleep, and the WPA2 keys. It also repairs the timer list of
++ * the ROM, which froze the chip as soon as an ad hoc network started.
++ *
++ * The chip can replace single words of its ROM. The table at the end lists
++ * those words; nearly all become a branch to the code here. The driver loads
++ * all of this only when an access point starts.
++ *
++ * This is ARMv4 code, not for the processor that runs Linux. It is position
++ * independent in this file and runs at AP_CODE in the chip.
++ */
++#include "wland_ap_fw.h"
++
++	.section .rodata, "a", %progbits
++	.syntax	unified
++	.arch	armv4t
++	.arm
++	.balign	4
++
++/* Memory and functions of the firmware in the ROM. */
++	.set	OWN, 0x109f18		@ own address
++	.set	BEACONS, 0x101bb4	@ number of beacons sent
++	.set	TXQ, 0x109d58		@ the send queues
++	.set	POOL_MGMT, 0x1038c0	@ memory for management frames
++	.set	POOL_STA, 0x1038d0	@ memory for stations
++
++	.set	HOST_FREE, 0x10392c	@ free places for packets of Linux, 16 bits
++	.set	HOST_RESERVE, 7		@ ... that data must leave
++
++	.set	rom_clear, 0x240	@ (to, bytes)
++	.set	rom_copy, 0x298		@ (to, from, bytes)
++	.set	rom_timer_add, 0x145c	@ insert a timer
++	.set	rom_timer_del, 0x13f0	@ remove a timer
++	.set	rom_sta_add, 0x195c	@ (entry, address)
++	.set	rom_new_id, 0x2358	@ a free place in the cipher unit
++	.set	rom_sta_del, 0x4d18	@ (address)
++	.set	rom_sta_find, 0x8194	@ (address)
++	.set	rom_tx_free, 0x848c	@ (descriptor)
++	.set	rom_bits, 0x8f70	@ (first bit, bits, address)
++	.set	rom_sta_id, 0x998c	@ (address)
++	.set	rom_add_key, 0x12b78	@ (key ID, type, place, mask, cipher, key, address, 1, MIC key)
++	.set	rom_alloc, 0x134f0	@ (pool, bytes)
++	.set	rom_tx, 0x19e58		@ (queues, queue, descriptor)
++	.set	rom_to_host, 0x1d72c	@ (frame, length, signal)
++	.set	rom_tx_mgmt, 0x269ec	@ (frame, length with checksum, 1, 0)
++	.set	rom_sta_init, 0xee08	@ (entry)
++	.set	rom_host_alloc, 0x14ca4	@ (who) memory for a packet of Linux
++	.set	rom_signal, 0xa35c	@ (what the receiver noted) signal strength
++	.set	rom_sta_rates, 0xf2e4	@ (entry, frame, length, place of the elements)
++
++	.macro	call function
++	mov	lr, pc
++	ldr	pc, =\function
++	.endm
++	.macro	lock saved, tmp
++	mrs	\saved, cpsr
++	orr	\tmp, \saved, #0xc0
++	msr	cpsr_c, \tmp
++	.endm
++	.macro	unlock saved
++	msr	cpsr_c, \saved
++	.endm
++
++	.global	wland_ap_fw_start
++wland_ap_fw_start:
++start:
++
++@ Exceptions: the ROM stops for good. Go on with the next instruction, or
++@ with the caller after a jump into nowhere.
++fault:	ldr	sp, =AP_STACK
++	push	{r0-r4, lr}
++	ldr	r0, =AP_DATA
++	ldr	r1, [r0, #AP_FAULTS]
++	add	r1, r1, #1
++	str	r1, [r0, #AP_FAULTS]
++	str	lr, [r0, #AP_FAULT_LR]
++	sub	r1, lr, #4
++	cmp	r1, #0x38000
++	blo	1f
++	sub	r1, r1, #0x100000
++	cmp	r1, #0x18000
++	blo	1f
++	mrs	r0, spsr
++	mrs	r1, cpsr
++	orr	r0, r0, #0xc0
++	bic	r0, r0, #0x20
++	msr	cpsr_c, r0
++	nop
++	mov	r4, lr
++	msr	cpsr_c, r1
++	nop
++	str	r4, [sp, #20]
++	ldmia	sp!, {r0-r4, pc}^
++1:	mrs	r1, cpsr
++	and	r1, r1, #0x1f
++	cmp	r1, #0x17		@ data abort: 8 behind the instruction
++	ldreq	r1, [sp, #20]
++	subeq	r1, r1, #4
++	streq	r1, [sp, #20]
++	ldmia	sp!, {r0-r4, pc}^
++
++@ A packet of Linux has arrived (interrupt): r4 packet, r6 length. The chip
++@ needs memory for the next one before it can tell Linux to go on. Without
++@ memory the ROM throws the packet away, also if it is a command, and Linux
++@ never learns of it. Keep the packet instead: Linux waits until the main
++@ loop has found memory. Commands may use the last reserve.
++rxhost:	ldrb	r0, [r4, #37]
++	and	r0, r0, #0xf0
++	cmp	r0, #0x40
++	moveq	r0, #0
++	movne	r0, #4
++	call	rom_host_alloc
++	cmp	r0, #0
++	ldrne	pc, =0x1c848
++	ldr	r1, =AP_HOST
++	str	r4, [r1]
++	str	r6, [r1, #AP_HOST_LEN]
++	ldr	r0, [r1, #AP_HOST_COUNT]
++	add	r0, r0, #1
++	str	r0, [r1, #AP_HOST_COUNT]
++	pop	{r3-r9, pc}
++again:	push	{r3-r9, lr}		@ the same from the main loop, r0 packet, r1 = AP_HOST
++	mov	r4, r0
++	ldr	r6, [r1, #AP_HOST_LEN]
++	mov	r9, #0
++	str	r9, [r1]
++	ldr	r7, =0x10ac38
++	b	rxhost
++
++@ Every round of the main loop.
++main:	push	{r4-r9, lr}
++	ldr	r1, =AP_HOST
++	ldr	r0, [r1]
++	cmp	r0, #0
++	beq	1f
++	ldr	r2, =HOST_FREE
++	ldrh	r2, [r2]
++	cmp	r2, #HOST_RESERVE
++	blhi	again
++1:	ldr	r4, =AP_DATA
++	ldr	r5, =AP_BOX
++	ldr	r0, [r5]
++	cmp	r0, #0
++	beq	1f
++	bl	command
++	mov	r0, #0
++	str	r0, [r5]
++1:	ldr	r0, [r4, #AP_QUEUED]
++	cmp	r0, #0
++	blne	release
++	pop	{r4-r9, lr}
++	ldr	lr, =0x128b4
++	ldr	pc, =0xe08
++
++@ A command of the driver: r0 command, r5 = AP_BOX.
++command:
++	push	{lr}
++	mov	r8, r0
++	ldr	r6, [r5, #AP_BOX_ARG]
++	add	r7, r5, #AP_BOX_DATA
++	cmp	r8, #AP_CMD_SEND
++	bne	1f
++	mov	r0, r7
++	mov	r1, r6
++	bl	send
++	pop	{pc}
++1:	cmp	r8, #AP_CMD_GROUP
++	beq	group
++	mov	r0, r7
++	bl	lookup
++	movs	r9, r0			@ r9 mask, r7 station
++	popeq	{pc}
++	mov	r7, r1
++	cmp	r8, #AP_CMD_KEY
++	beq	2f
++	cmp	r8, #AP_CMD_NOKEY
++	beq	3f
++	cmp	r8, #AP_CMD_DROP
++	popne	{pc}
++	and	r0, r6, #0xff
++	mov	r1, r7
++	bl	frame
++	mov	r1, r6, lsr #16
++	strh	r1, [r0]
++	ldr	r0, =AP_FRAME
++	mov	r1, #26
++	bl	send
++	mov	r0, r9
++	mov	r1, r7
++	pop	{lr}
++	b	remove
++2:	mov	r0, r7
++	call	rom_sta_find
++	cmp	r0, #0
++	popeq	{pc}
++	ldrb	r2, [r0]
++	mov	r0, #0
++	mov	r1, r7
++	add	r3, r5, #AP_BOX_KEY
++	bl	setkey
++	mov	r0, #0
++	str	r0, [r7, #AP_STA_PN_HI]
++	str	r0, [r7, #AP_STA_PN_LO]
++	ldrh	r0, [r7, #AP_STA_FLAGS]
++	orr	r0, r0, #AP_STA_KEY
++	strh	r0, [r7, #AP_STA_FLAGS]
++	pop	{pc}
++3:	ldrh	r0, [r7, #AP_STA_FLAGS]
++	bic	r0, r0, #AP_STA_KEY
++	strh	r0, [r7, #AP_STA_FLAGS]
++	pop	{pc}
++group:	ldr	r0, [r4, #AP_GROUP_ID]
++	cmp	r0, #0
++	bne	1f
++	call	rom_new_id
++	str	r0, [r4, #AP_GROUP_ID]
++1:	mov	r2, r0			@ r2 place
++	ldr	r1, =OWN
++	mov	r0, r6
++	add	r3, r5, #AP_BOX_KEY
++	bl	setkey
++	mov	r0, #1
++	str	r0, [r4, #AP_GROUP]
++	pop	{pc}
++
++@ A key for sending and for receiving: r0 key ID, r1 address, r2 place, r3 key.
++@ The chip sends only with keys of type 1. The types 2 and 3 are for what a
++@ station receives from its access point; a frame that should be sent with them
++@ stays in the chip and blocks all others.
++setkey:	push	{lr}
++	sub	sp, sp, #20
++	str	r3, [sp, #4]
++	mov	r3, #2			@ CCMP
++	str	r3, [sp]
++	str	r1, [sp, #8]
++	mov	r3, #1
++	str	r3, [sp, #12]
++	mov	r1, r3
++	mov	r3, #0
++	str	r3, [sp, #16]
++	call	rom_add_key
++	add	sp, sp, #20
++	pop	{pc}
++	.ltorg
++
++@ Timers of the ROM: starting a timer that already ran put it into the list
++@ twice, and the next search in the list never ended. Remove it first, with
++@ the interrupts off. r0 timer, r1 ticks.
++tstart:	push	{r4, r5, r6, lr}
++	lock	r5, r6
++	mov	r4, r0
++	mov	r6, r1
++	call	rom_timer_del
++	str	r6, [r4, #4]
++	mov	r0, r4
++	call	rom_timer_add
++	mov	r0, #2
++	strb	r0, [r4, #1]
++	unlock	r5
++	pop	{r4, r5, r6, pc}
++tstop:	push	{r4, r5, r6, lr}
++	lock	r5, r6
++	mov	r4, r0
++	call	rom_timer_del
++	mov	r0, #1
++	strb	r0, [r4, #1]
++	unlock	r5
++	pop	{r4, r5, r6, pc}
++
++@ Small helpers.
++copy:	ldrb	r3, [r1], #1		@ r0 to, r1 from, r2 bytes
++	strb	r3, [r0], #1
++	subs	r2, r2, #1
++	bne	copy
++	mov	pc, lr
++
++lookup:	ldr	r1, =AP_DATA + AP_STA	@ r0 address; gives r0 mask or 0, r1 station
++	mov	r2, #1
++1:	ldrh	r3, [r1, #AP_STA_FLAGS]
++	tst	r3, #AP_STA_USED
++	beq	2f
++	ldrh	r3, [r1]
++	ldrh	ip, [r0]
++	cmp	r3, ip
++	ldrheq	r3, [r1, #2]
++	ldrheq	ip, [r0, #2]
++	cmpeq	r3, ip
++	ldrheq	r3, [r1, #4]
++	ldrheq	ip, [r0, #4]
++	cmpeq	r3, ip
++	beq	3f
++2:	add	r1, r1, #AP_STA_SIZE
++	mov	r2, r2, lsl #1
++	cmp	r2, #1 << AP_STATIONS
++	bne	1b
++	mov	r2, #0
++3:	mov	r0, r2
++	mov	pc, lr
++
++toown:	ldr	r1, =OWN		@ "eq" if r0 is the own address
++	ldrh	r2, [r0]
++	ldrh	r3, [r1]
++	cmp	r2, r3
++	ldrheq	r2, [r0, #2]
++	ldrheq	r3, [r1, #2]
++	cmpeq	r2, r3
++	ldrheq	r2, [r0, #4]
++	ldrheq	r3, [r1, #4]
++	cmpeq	r2, r3
++	mov	pc, lr
++
++frame:	push	{r4, lr}		@ head of a management frame: r0 type, r1 to
++	ldr	r4, =AP_FRAME		@ gives r0 = place of the contents
++	ldr	r2, =0x013a0000
++	orr	r0, r0, r2
++	str	r0, [r4]
++	add	r0, r4, #4
++	mov	r2, #6
++	bl	copy
++	ldr	r1, =OWN
++	mov	r2, #6
++	bl	copy
++	ldr	r1, =OWN
++	mov	r2, #6
++	bl	copy
++	mov	r1, #0
++	strh	r1, [r0], #2
++	pop	{r4, pc}
++
++send:	push	{r4, r5, r6, lr}	@ r0 frame, r1 length without checksum
++	mov	r4, r0
++	mov	r5, r1
++	ldr	r0, =POOL_MGMT
++	mov	r1, #500
++	call	rom_alloc
++	movs	r6, r0
++	beq	1f
++	mov	r1, r4
++	mov	r2, r5
++	bl	copy
++	mov	r0, r6
++	add	r1, r5, #4
++	mov	r2, #1
++	mov	r3, #0
++	call	rom_tx_mgmt
++	pop	{r4, r5, r6, pc}
++1:	pop	{r4, r5, r6, lr}
++nomem:	ldr	r1, =AP_DATA
++	ldr	r0, [r1, #AP_NOMEM]
++	add	r0, r0, #1
++	str	r0, [r1, #AP_NOMEM]
++	mov	r0, #0
++	mov	pc, lr
++
++tell:	push	{r4, r5, lr}		@ pass a frame to Linux: r0 frame, r1 length with checksum
++	ldr	r4, =0x1021b3		@ the same way as a search result
++	ldrb	r5, [r4]
++	mov	r2, #1
++	strb	r2, [r4]
++	mov	r2, #0
++	call	rom_to_host
++	strb	r5, [r4]
++	pop	{r4, r5, pc}
++	.ltorg
++
++@ Management frames: r4 frame, r5 length, r6 type.
++mgmt:	ldr	r7, =0x10a354
++	cmp	r6, #0xb0		@ authentication
++	cmpne	r6, #0x00		@ joining
++	cmpne	r6, #0x20		@ joining again
++	cmpne	r6, #0xa0		@ leaving
++	cmpne	r6, #0xc0
++	beq	1f
++	cmp	r6, #0x80
++	ldr	pc, =0x231d0
++1:	bl	join
++	ldr	pc, =0x23244
++
++join:	push	{r4-r9, lr}
++	add	r0, r4, #4
++	bl	toown
++	bne	9f
++	add	r8, r4, #10		@ r8 address of the station
++	cmp	r6, #0xb0
++	beq	auth
++	mov	r0, r8
++	bl	lookup
++	movs	r7, r0			@ r7 mask, r9 station
++	mov	r9, r1
++	and	r0, r6, #0xdf
++	beq	2f
++	cmp	r0, #0
++	beq	3f
++	mov	r0, r7			@ it leaves
++	mov	r1, r9
++	bl	remove
++	b	8f
++2:	cmp	r0, #0			@ not known here
++	moveq	r0, #0xc0
++	moveq	r1, r8
++	moveq	r2, #9			@ "has not authenticated"
++	bleq	goaway
++	b	9f
++3:	mov	r0, r8			@ the rates it can receive, without them 1 Mbit/s
++	call	rom_sta_find
++	cmp	r0, #0
++	beq	5f
++	mov	r1, #0
++	strb	r1, [r0, #14]		@ not known yet
++	mov	r1, r4
++	mov	r2, r5
++	tst	r6, #0x20
++	moveq	r3, #28			@ place of the elements
++	movne	r3, #34
++	call	rom_sta_rates
++5:	add	r0, r6, #0x10
++	mov	r1, r8
++	bl	frame
++	adr	r1, joined
++	mov	r2, #joinend - joined
++	bl	copy
++	ldr	r1, =AP_FRAME
++	ldr	r0, =AP_DATA
++	ldr	r0, [r0, #AP_SECURE]
++	cmp	r0, #0
++	ldrbne	r0, [r1, #24]
++	orrne	r0, r0, #0x10
++	strbne	r0, [r1, #24]
++	mov	r0, #0
++4:	add	r0, r0, #1
++	movs	r7, r7, lsr #1
++	bne	4b
++	strb	r0, [r1, #28]		@ association ID
++	mov	r0, #AP_STA_USED | AP_STA_JOINED
++	strh	r0, [r9, #AP_STA_FLAGS]
++	mov	r0, r1
++	mov	r1, #24 + joinend - joined
++	bl	send
++8:	mov	r0, r4
++	mov	r1, r5
++	bl	tell
++9:	pop	{r4-r9, pc}
++
++auth:	ldrh	r0, [r4, #24]		@ only the open method, step 1
++	cmp	r0, #0
++	ldrheq	r0, [r4, #26]
++	cmpeq	r0, #1
++	bne	9b
++	mov	r0, r8
++	bl	newsta
++	movs	r7, r0
++	blne	entry
++	cmp	r0, #0
++	moveq	r7, #0
++	mov	r0, #0xb0
++	mov	r1, r8
++	bl	frame
++	mov	r1, #0
++	strh	r1, [r0], #2
++	mov	r1, #2
++	strh	r1, [r0], #2
++	cmp	r7, #0
++	movne	r1, #0
++	moveq	r1, #17			@ "no place left"
++	strh	r1, [r0]
++	ldr	r0, =AP_FRAME
++	mov	r1, #30
++	bl	send
++	b	9b
++
++@ Contents of the answer to a station that joins: short slots, status 0,
++@ association ID, 1 to 11 Mbit/s and 6 to 54 Mbit/s.
++joined:	.byte	0x21, 0x04, 0, 0, 1, 0xc0
++	.byte	1, 8, 0x82, 0x84, 0x8b, 0x8c, 0x96, 0x98, 0xb0, 0x12
++	.byte	0x32, 4, 0x24, 0x48, 0x60, 0x6c
++joinend:
++	.balign	4
++
++goaway:	push	{r4, lr}		@ r0 type, r1 to, r2 reason
++	mov	r4, r2
++	bl	frame
++	strh	r4, [r0]
++	ldr	r0, =AP_FRAME
++	mov	r1, #26
++	bl	send
++	pop	{r4, pc}
++
++newsta:	push	{r4, r5, lr}		@ r0 address; gives r0 mask (0: full), r1 station
++	mov	r4, r0
++	bl	lookup
++	cmp	r0, #0
++	bne	2f
++1:	ldr	r1, =AP_DATA + AP_STA	@ a free place
++	mov	r0, #1
++5:	ldrh	r3, [r1, #AP_STA_FLAGS]
++	cmp	r3, #0
++	beq	2f
++	add	r1, r1, #AP_STA_SIZE
++	mov	r0, r0, lsl #1
++	cmp	r0, #1 << AP_STATIONS
++	bne	5b
++	ldr	r1, =AP_DATA + AP_STA	@ or one that did not join after all
++	mov	r0, #1
++6:	ldrh	r3, [r1, #AP_STA_FLAGS]
++	tst	r3, #AP_STA_JOINED
++	bne	7f
++	bl	remove
++	b	1b
++7:	add	r1, r1, #AP_STA_SIZE
++	mov	r0, r0, lsl #1
++	cmp	r0, #1 << AP_STATIONS
++	bne	6b
++	mov	r0, #0
++	pop	{r4, r5, pc}
++2:	ldrh	r3, [r4]
++	strh	r3, [r1]
++	ldrh	r3, [r4, #2]
++	strh	r3, [r1, #2]
++	ldrh	r3, [r4, #4]
++	strh	r3, [r1, #4]
++	ldr	r3, =BEACONS
++	ldr	r3, [r3]
++	str	r3, [r1, #AP_STA_SEEN]
++	mov	r3, #AP_STA_USED
++	strh	r3, [r1, #AP_STA_FLAGS]
++awake:	ldr	r5, =AP_DATA		@ r0 mask: it does not sleep
++	lock	r2, r3
++	ldr	r3, [r5, #AP_SLEEP]
++	bic	r3, r3, r0
++	str	r3, [r5, #AP_SLEEP]
++	ldr	r3, [r5, #AP_ASKED]
++	bic	r3, r3, r0
++	str	r3, [r5, #AP_ASKED]
++	unlock	r2
++	pop	{r4, r5, pc}
++
++entry:	push	{r4, lr}		@ the firmware's own list; r8 address, gives 0: no memory
++	mov	r0, r8
++	call	rom_sta_find
++	cmp	r0, #0
++	popne	{r4, pc}
++	ldr	r0, =POOL_STA
++	mov	r1, #476
++	call	rom_alloc
++	movs	r4, r0
++	beq	2f
++	mov	r1, #476
++	call	rom_clear
++	mov	r0, r4
++	mov	r1, r8
++	call	rom_sta_add
++	mov	r0, r8
++	call	rom_sta_id
++	strb	r0, [r4]
++	cmp	r0, #0
++	beq	1f
++	mov	r0, r4
++	call	rom_sta_init
++	mov	r0, r4
++	pop	{r4, pc}
++1:	mov	r0, r8
++	call	rom_sta_del
++2:	pop	{r4, lr}
++	b	nomem
++
++remove:	push	{r4-r7, lr}		@ r0 mask, r1 station
++	mov	r4, r0
++	mov	r5, r1
++	ldr	r6, =AP_DATA
++	ldrh	r0, [r5, #AP_STA_FLAGS]
++	tst	r0, #AP_STA_KEY
++	beq	1f
++	mov	r0, r5			@ overwrite its key
++	call	rom_sta_find
++	cmp	r0, #0
++	beq	1f
++	ldrb	r0, [r0]
++	adr	r1, zero
++	mov	r2, r1
++	bl	setkey
++1:	mov	r0, #0
++	strh	r0, [r5, #AP_STA_FLAGS]
++	mov	r0, r4
++	bl	wake
++	mov	r7, #0			@ forget the frames kept for it
++2:	ldr	r0, [r6, #AP_QUEUED]
++	cmp	r7, r0
++	bhs	3f
++	add	r1, r6, #AP_LIST
++	add	r1, r1, r7, lsl #4
++	ldr	r1, [r1, #8]
++	cmp	r1, r4
++	addne	r7, r7, #1
++	bne	2b
++	mov	r0, r7
++	bl	unlist
++	call	rom_tx_free
++	b	2b
++3:	mov	r0, r5
++	call	rom_sta_del
++	bl	settim
++	pop	{r4-r7, pc}
++wake:	push	{r4, r5, lr}
++	b	awake
++zero:	.word	0, 0, 0, 0
++	.ltorg
++
++@ Received frames, in the interrupt: who sleeps, who wants a frame, who is
++@ still there. r0 frame, r6 descriptor.
++rx:	mov	r7, r0
++	push	{r0-r5, ip, lr}
++	mov	r4, r0
++	add	r0, r4, #4
++	bl	toown
++	bne	9f
++	mov	r0, #0			@ only frames with a good checksum
++	mov	r1, #4
++	mov	r2, r6
++	call	rom_bits
++	and	r0, r0, #0xff
++	cmp	r0, #1
++	bne	9f
++	add	r0, r4, #10
++	bl	lookup
++	cmp	r0, #0
++	beq	9f
++	ldr	r5, =AP_DATA
++	ldr	r2, =BEACONS
++	ldr	r2, [r2]
++	str	r2, [r1, #AP_STA_SEEN]
++	ldrb	r2, [r4]
++	cmp	r2, #0xa4		@ PS-Poll
++	ldreq	r1, [r5, #AP_ASKED]
++	orreq	r1, r1, r0
++	streq	r1, [r5, #AP_ASKED]
++	beq	9f
++	and	r2, r2, #0x0c
++	cmp	r2, #8			@ data: with the mark "I sleep now"?
++	bne	9f
++	ldrb	r2, [r4, #1]
++	ldr	r3, [r5, #AP_SLEEP]
++	tst	r2, #0x10
++	orrne	r3, r3, r0
++	biceq	r3, r3, r0
++	str	r3, [r5, #AP_SLEEP]
++9:	pop	{r0-r5, ip, lr}
++	ldr	pc, =0x1bbe0
++
++@ Received data in the main loop: r0 what is known about the frame. Gives 1
++@ to throw it away.
++rxdata:	ldrb	r1, [r0, #49]
++	cmp	r1, #8
++	movne	r0, #0
++	movne	pc, lr
++	push	{r4-r7, lr}
++	mov	r7, r0
++	ldr	r4, [r0, #4]		@ r4 frame
++	ldr	r5, =AP_DATA
++	ldrb	r0, [r4, #1]
++	and	r0, r0, #3
++	cmp	r0, #1			@ only "to the access point"
++	bne	8f
++	add	r0, r4, #10
++	bl	lookup
++	mov	r6, r1			@ r6 station
++	cmp	r0, #0
++	ldrhne	r0, [r6, #AP_STA_FLAGS]
++	tst	r0, #AP_STA_JOINED
++	beq	7f
++	ldr	r0, [r7, #24]
++	call	rom_signal
++	str	r0, [r6, #AP_STA_SIGNAL]
++	ldrh	r0, [r6, #AP_STA_FLAGS]
++	ldrb	r1, [r4]
++	tst	r1, #0x40		@ without contents
++	bne	8f
++	mov	r2, #24
++	tst	r1, #0x80
++	addne	r2, r2, #2
++	add	r2, r2, r4		@ r2 behind the head
++	ldr	r1, [r5, #AP_SECURE]
++	cmp	r1, #0
++	beq	6f
++	ldrb	r1, [r7]		@ cipher
++	cmp	r1, #2
++	bne	1f
++	tst	r0, #AP_STA_KEY
++	beq	8f
++	ldrb	r0, [r2, #7]		@ the packet number must grow
++	ldrb	r1, [r2, #6]
++	orr	r0, r1, r0, lsl #8
++	ldrb	r1, [r2, #5]
++	orr	r0, r1, r0, lsl #8
++	ldrb	r1, [r2, #4]
++	orr	r0, r1, r0, lsl #8
++	ldrb	r1, [r2, #1]
++	ldrb	r2, [r2]
++	orr	r1, r2, r1, lsl #8
++	ldr	r2, [r6, #AP_STA_PN_HI]
++	cmp	r0, r2
++	ldreq	r2, [r6, #AP_STA_PN_LO]
++	cmpeq	r1, r2
++	ldrls	r0, [r5, #AP_REPLAYED]
++	addls	r0, r0, #1
++	strls	r0, [r5, #AP_REPLAYED]
++	bls	8f
++	str	r0, [r6, #AP_STA_PN_HI]
++	str	r1, [r6, #AP_STA_PN_LO]
++	b	6f
++1:	cmp	r1, #3			@ not encrypted: only the key exchange
++	bne	8f
++	ldrb	r0, [r2, #6]
++	ldrb	r1, [r2, #7]
++	cmp	r0, #0x88
++	cmpeq	r1, #0x8e
++	bne	8f
++6:	mov	r0, #0
++	pop	{r4-r7, pc}
++7:	ldr	r0, =BEACONS		@ it has not joined (any more): say so
++	ldr	r0, [r0]
++	ldr	r1, [r5, #AP_WARNED]
++	cmp	r0, r1
++	beq	8f
++	str	r0, [r5, #AP_WARNED]
++	mov	r0, #0xc0
++	add	r1, r4, #10
++	mov	r2, #7
++	bl	goaway
++8:	mov	r0, #1
++	pop	{r4-r7, pc}
++	.ltorg
++
++@ Beacon and answer to a search.
++ownid:	ldr	r1, =OWN		@ the own address instead of a random one
++	ldrh	r2, [r1]
++	strh	r2, [r0]
++	ldrh	r2, [r1, #2]
++	strh	r2, [r0, #2]
++	ldrh	r2, [r1, #4]
++	strh	r2, [r0, #4]
++	ldr	pc, =0x252d8
++beacon:	ldr	r1, =AP_DATA		@ r4 beacon, r0 length so far: traffic map, not the ad hoc element
++	str	r0, [r1, #AP_TIM]
++	add	r1, r4, r0
++	mov	r2, #5
++	strb	r2, [r1], #1
++	mov	r2, #4
++	strb	r2, [r1], #1
++	mov	r2, #0
++	strb	r2, [r1], #1
++	mov	r2, #1
++	strb	r2, [r1], #1
++	mov	r2, #0
++	strb	r2, [r1], #1
++	strb	r2, [r1]
++	add	r0, r0, #6
++	bl	rsn
++	mov	r6, r0
++	ldr	pc, =0x15a94
++answer:	bl	rsn			@ the same for the answer, without the map
++	mov	r6, r0
++	ldr	pc, =0x164c4
++rsn:	push	{r5, lr}		@ r4 frame, r0 length so far; gives the new length
++	mov	r5, r0
++	ldr	r1, =AP_DATA + AP_RSN
++	ldrb	r2, [r1, #1]
++	cmp	r2, #0
++	beq	1f
++	add	r2, r2, #2
++	add	r5, r5, r2
++	add	r0, r0, r4
++	bl	copy
++1:	mov	r0, r5
++	pop	{r5, pc}
++
++@ Data to send. r4 what Linux sent: +6 to, +28 from, +34 type.
++txkey:	ldr	r0, =AP_DATA		@ which key; +64 cipher, +40 type, +52 place
++	ldr	r1, [r0, #AP_SECURE]
++	cmp	r1, #0
++	beq	9f
++	ldrb	r1, [r4, #6]
++	tst	r1, #1
++	beq	1f
++	ldr	r1, [r0, #AP_GROUP]
++	cmp	r1, #0
++	beq	8f
++	strb	r1, [sp, #40]
++	ldr	r1, [r0, #AP_GROUP_ID]
++	strb	r1, [sp, #52]
++	b	2f
++1:	add	r0, r4, #6
++	bl	lookup
++	cmp	r0, #0
++	beq	8f
++	ldrh	r0, [r1, #AP_STA_FLAGS]
++	tst	r0, #AP_STA_KEY
++	bne	2f
++	ldrh	r0, [r4, #34]		@ no key yet: only the key exchange
++	ldr	r1, =0x888e
++	cmp	r0, r1
++	bne	8f
++	b	9f
++2:	mov	r0, #2			@ CCMP
++	strb	r0, [sp, #64]
++9:	add	r0, r4, #6
++	ldr	pc, =0x23bb0
++8:	ldr	pc, =0x23e7c		@ throw it away
++addrs:	orr	r0, r0, #2		@ r5 frame: "from the access point", to, own address, from
++	strb	r0, [r5, #1]
++	add	r0, r5, #4
++	mov	r1, sl
++	mov	r2, #6
++	call	rom_copy
++	ldr	r1, =OWN
++	mov	r2, #6
++	add	r0, r5, #10
++	call	rom_copy
++	add	r1, r4, #28
++	ldr	pc, =0x23fc4
++
++@ Stations that sleep: keep their frames, announce them in the beacon, send
++@ them when the station is awake, asks, or after 5 seconds. Frames for all
++@ wait for the next beacon if a station sleeps.
++keep:	push	{r0-r5, lr}		@ r1 address, r3 queue, r7 descriptor
++	ldr	r4, =AP_DATA
++	ldrb	r0, [r1]
++	tst	r0, #1
++	bne	1f
++	mov	r0, r1
++	bl	lookup
++	mov	r5, r0
++	ldr	r2, [r4, #AP_SLEEP]
++	tst	r2, r5
++	beq	9f
++	b	2f
++1:	ldr	r2, [r4, #AP_SLEEP]
++	cmp	r2, #0
++	beq	9f
++	mov	r5, #AP_LIST_ALL
++2:	ldr	r2, [r4, #AP_QUEUED]
++	cmp	r2, #AP_LIST_MAX
++	bhs	9f
++	add	r3, r4, #AP_LIST
++	mov	r1, r2
++	mov	r0, #0
++3:	subs	r1, r1, #1
++	bmi	4f
++	ldr	ip, [r3, #8]
++	cmp	ip, r5
++	addeq	r0, r0, #1
++	add	r3, r3, #16
++	b	3b
++4:	cmp	r0, #AP_LIST_ONE
++	bhs	9f
++	ldr	r0, [sp, #12]
++	ldr	r1, =BEACONS
++	ldr	r1, [r1]
++	str	r7, [r3]
++	str	r0, [r3, #4]
++	str	r5, [r3, #8]
++	str	r1, [r3, #12]
++	add	r2, r2, #1
++	str	r2, [r4, #AP_QUEUED]
++	ldr	r2, [r4, #AP_KEPT]
++	add	r2, r2, #1
++	str	r2, [r4, #AP_KEPT]
++	bl	settim
++	pop	{r0-r5, lr}
++	mov	r0, #1
++	ldr	pc, =0x241ec
++9:	pop	{r0-r5, lr}
++	ldr	lr, =0x241ec
++	ldr	pc, =0x26bb0
++
++settim:	push	{r4, r5, lr}		@ traffic map, in both copies of the beacon
++	ldr	r4, =AP_DATA
++	ldr	r0, [r4, #AP_QUEUED]
++	add	r1, r4, #AP_LIST
++	mov	r2, #0
++1:	subs	r0, r0, #1
++	ldrpl	r3, [r1, #8]
++	orrpl	r2, r2, r3
++	addpl	r1, r1, #16
++	bpl	1b
++	mov	r5, r2, lsr #8
++	and	r2, r2, #0x7f
++	mov	r2, r2, lsl #1
++	ldr	r3, [r4, #AP_TIM]
++	ldr	r0, =0x100aa8
++	ldr	r1, [r0]
++	cmp	r1, #0
++	addne	r1, r1, r3
++	strbne	r5, [r1, #4]
++	strbne	r2, [r1, #5]
++	ldr	r1, [r0, #4]
++	cmp	r1, #0
++	addne	r1, r1, r3
++	strbne	r5, [r1, #4]
++	strbne	r2, [r1, #5]
++	pop	{r4, r5, pc}
++
++unlist:	push	{r4, r5, lr}		@ r0 number in the list; gives r0 descriptor, r1 queue
++	ldr	r3, =AP_DATA
++	add	r2, r3, #AP_LIST
++	add	r2, r2, r0, lsl #4
++	ldr	r4, [r2]
++	ldr	r5, [r2, #4]
++	ldr	ip, [r3, #AP_QUEUED]
++	sub	ip, ip, #1
++	str	ip, [r3, #AP_QUEUED]
++	sub	ip, ip, r0
++	movs	ip, ip, lsl #2
++	beq	2f
++1:	ldr	r1, [r2, #16]
++	str	r1, [r2], #4
++	subs	ip, ip, #1
++	bne	1b
++2:	mov	r0, r4
++	mov	r1, r5
++	pop	{r4, r5, pc}
++
++release:
++	push	{r4-r9, lr}
++	ldr	r4, =AP_DATA
++	ldr	r9, =BEACONS
++	ldr	r9, [r9]
++	mov	r5, #0			@ number in the list
++1:	ldr	r0, [r4, #AP_QUEUED]
++	cmp	r5, r0
++	bhs	8f
++	add	r6, r4, #AP_LIST
++	add	r6, r6, r5, lsl #4
++	ldr	r1, [r6, #8]
++	ldr	r2, [r6, #12]
++	subs	r2, r9, r2		@ beacons since then
++	cmp	r1, #AP_LIST_ALL
++	bne	2f
++	cmp	r2, #0
++	bne	4f
++	b	3f
++2:	ldr	r3, [r4, #AP_SLEEP]
++	tst	r3, r1
++	beq	4f
++	cmp	r2, #50
++	ldrhi	r3, [r4, #AP_OLD]
++	addhi	r3, r3, #1
++	strhi	r3, [r4, #AP_OLD]
++	bhi	4f
++	lock	r8, r3
++	ldr	r3, [r4, #AP_ASKED]
++	tst	r3, r1
++	bicne	r3, r3, r1
++	strne	r3, [r4, #AP_ASKED]
++	unlock	r8			@ does not touch the result of the test
++	bne	4f
++3:	add	r5, r5, #1
++	b	1b
++4:	ldr	r0, [r4, #AP_LATER]
++	add	r0, r0, #1
++	str	r0, [r4, #AP_LATER]
++	mov	r0, r5
++	bl	unlist
++	mov	r6, r0
++	mov	r2, r0
++	ldr	r0, =TXQ
++	call	rom_tx
++	cmp	r0, #0
++	movne	r0, r6
++	movne	lr, pc
++	ldrne	pc, =rom_tx_free
++	bl	settim
++	b	1b
++8:	pop	{r4-r9, pc}
++	.ltorg
++
++@ The words of the ROM to replace: address, new word.
++	.macro	hook rom, label
++	.word	\rom, 0xea000000 | (((AP_CODE + (\label - start) - \rom - 8) >> 2) & 0xffffff)
++	.endm
++	.global	wland_ap_fw_hooks
++wland_ap_fw_hooks:
++	hook	0x00078, fault
++	hook	0x00f14, tstart
++	hook	0x00f30, tstop
++	hook	0x07cdc, rxdata
++	hook	0x128b0, main
++	hook	0x15a74, beacon
++	hook	0x164a0, answer
++	hook	0x1bbdc, rx
++	hook	0x231cc, mgmt
++	hook	0x23bac, txkey
++	hook	0x23f5c, addrs
++	hook	0x241e8, keep
++	hook	0x252d4, ownid
++	.word	0x02298, 0xe3a01001	@ skip the 8 bytes behind the head of an encrypted frame
++	.global	wland_ap_fw_capability
++wland_ap_fw_capability:
++	.word	0x1eb48, 0x13a02001	@ "I am an access point"; the driver adds "encrypted"
++	.word	0x1759c, 0xe1a00000	@ leave the sender in ARP messages, it may be another station
++	hook	0x1c840, rxhost		@ must be the last one, see ap_unload()
++	.global	wland_ap_fw_end
++wland_ap_fw_end:
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.h
+new file mode 100644
+index 0000000..31da1f4
+--- /dev/null
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_ap_fw.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Memory of the RDA5991G that the access point code uses. Shared by the code
++ * for the chip (wland_ap_fw.S) and the driver (wland_ap.c).
++ */
++#ifndef _WLAND_AP_FW_H_
++#define _WLAND_AP_FW_H_
++
++/* The chip's memory from 0x110340 to 0x114000 is not used by its firmware. */
++#define AP_CODE			0x00110340
++#define AP_CODE_END		0x00113000
++#define AP_DATA			0x00113000
++#define AP_BOX			0x00113300	/* commands of the driver */
++#define AP_HOST			0x00113500	/* packet of Linux that waits for memory */
++#define AP_FRAME		0x00113c00	/* management frame being built */
++#define AP_STACK		0x00113ff0	/* of the exception handler */
++
++/* Words at AP_DATA. The driver clears them, then sets AP_SECURE and AP_RSN. */
++#define AP_SECURE		0x00	/* 1: WPA2 */
++#define AP_FAULTS		0x08	/* exceptions that were survived */
++#define AP_FAULT_LR		0x0c	/* return address of the last one */
++#define AP_TIM			0x10	/* place of the traffic map in the beacon */
++#define AP_GROUP		0x14	/* type of the group key, 0: none */
++#define AP_GROUP_ID		0x18	/* place of the group key in the cipher unit */
++#define AP_SLEEP		0x1c	/* mask of the stations that sleep */
++#define AP_ASKED		0x20	/* ... that asked for one frame */
++#define AP_QUEUED		0x24	/* frames in the list */
++#define AP_WARNED		0x28	/* time of the last "you have not joined" */
++#define AP_KEPT			0x2c	/* statistics: frames kept for sleepers */
++#define AP_LATER		0x30	/* ... and sent later */
++#define AP_OLD			0x34	/* ... because they were too old */
++#define AP_NOMEM		0x38	/* no memory */
++#define AP_REPLAYED		0x3c	/* frames dropped for their packet number */
++
++/* Seven stations. Station n has the association ID n + 1. */
++#define AP_STA			0x40
++#define AP_STA_SIZE		32
++#define AP_STATIONS		7
++#define AP_STA_FLAGS		6	/* after the address, 16 bits */
++#define AP_STA_PN_HI		8	/* packet number of the last frame */
++#define AP_STA_PN_LO		12
++#define AP_STA_SEEN		16	/* beacon count at the last frame */
++#define AP_STA_SIGNAL		20	/* strength of the last data frame, dBm */
++#define AP_STA_USED		1
++#define AP_STA_JOINED		2
++#define AP_STA_KEY		4
++
++/* Frames kept for stations that sleep: descriptor, queue, mask, time. */
++#define AP_LIST			0x120
++#define AP_LIST_MAX		20	/* the chip has about 32 places for packets */
++#define AP_LIST_ONE		12	/* most for one station */
++#define AP_LIST_ALL		0x100	/* mask of a frame for all stations */
++
++#define AP_RSN			0x260	/* RSN element, 32 bytes, length 0: none */
++#define AP_RSN_MAX		32
++#define AP_DATA_SIZE		0x280
++
++/* AP_BOX: command (the chip writes 0 when it is done), argument, data. */
++#define AP_BOX_ARG		4
++#define AP_BOX_DATA		8
++#define AP_BOX_KEY		24
++#define AP_BOX_SIZE		0x200
++
++/* AP_HOST: the packet (0: none), its length, how many have waited. */
++#define AP_HOST_LEN		4
++#define AP_HOST_COUNT		8
++#define AP_HOST_SIZE		12
++
++#define AP_CMD_SEND		1	/* argument: length; data: a frame */
++#define AP_CMD_KEY		2	/* data: address; key */
++#define AP_CMD_NOKEY		3	/* data: address */
++#define AP_CMD_GROUP		4	/* argument: key ID; key */
++#define AP_CMD_DROP		5	/* argument: frame type, reason << 16 */
++
++#define AP_SEND_MAX		480
++
++#endif /* _WLAND_AP_FW_H_ */
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+index ec3ed64..4b1e022 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+@@ -186,7 +186,10 @@ static const u32 __wl_cipher_suites[] = {
+ 	WLAN_CIPHER_SUITE_WEP104,
+ 	WLAN_CIPHER_SUITE_TKIP,
+ 	WLAN_CIPHER_SUITE_CCMP,
+-	WLAN_CIPHER_SUITE_AES_CMAC,
++	/*
++	 * No WLAN_CIPHER_SUITE_AES_CMAC: the firmware ignores its key ("key_id
++	 * > 3"), so management frames are never protected.
++	 */
+ #ifdef WLAND_WAPI_SUPPORT
+ 	WLAN_CIPHER_SUITE_SMS4
+ #endif /*WLAND_WAPI_SUPPORT */
+@@ -400,18 +403,6 @@ static bool wland_tlv_has_ie(u8 * ie, u8 ** tlvs, u32 * tlvs_len, u8 * oui,
+ 	return false;
+ }
+ 
+-static struct wland_vs_tlv *wland_find_wpaie(u8 * parse, u32 len)
+-{
+-	struct wland_tlv *ie;
+-
+-	while ((ie = wland_parse_tlvs(parse, len, WLAN_EID_VENDOR_SPECIFIC))) {
+-		if (wland_tlv_has_ie((u8 *) ie, &parse, &len, WPA_OUI,
+-				TLV_OUI_LEN, WPA_OUI_TYPE))
+-			return (struct wland_vs_tlv *) ie;
+-	}
+-	return NULL;
+-}
+-
+ static struct wland_vs_tlv *wland_find_wpsie(u8 * parse, u32 len)
+ {
+ 	struct wland_tlv *ie;
+@@ -829,6 +820,10 @@ static s32 wland_cfg80211_scan(struct wiphy *wiphy,
+ 	if (!check_vif_up(vif))
+ 		return -EIO;
+ 
++	/* The access point stays on its channel. */
++	if (vif->mode == WL_MODE_AP)
++		return -EOPNOTSUPP;
++
+ 	while (test_bit(SCAN_STATUS_BUSY, &cfg->scan_status)) {
+ 		WLAND_DBG(CFG80211, DEBUG,
+ 			"Scanning already: status (%lu)\n", cfg->scan_status);
+@@ -1728,6 +1723,9 @@ static s32 wland_cfg80211_config_default_key(struct wiphy *wiphy,
+ 	if (!check_vif_up(ifp->vif))
+ 		return -EIO;
+ 
++	if (ifp->vif->mode == WL_MODE_AP)
++		return 0;
++
+ 	err = wland_fil_iovar_data_get(ifp, "wsec", &wsec, sizeof(u32));
+ 	if (err < 0) {
+ 		WLAND_ERR("WLC_GET_WSEC error (%d)\n", err);
+@@ -1888,6 +1886,10 @@ static s32 wland_cfg80211_add_key(struct wiphy *wiphy, struct net_device *ndev,
+ 	if (!check_vif_up(ifp->vif))
+ 		return -EIO;
+ 
++	if (ifp->vif->mode == WL_MODE_AP)
++		return wland_ap_add_key(ifp, key_idx, pairwise, mac_addr,
++					params);
++
+ 	if (mac_addr)
+ 		return wland_add_ptkey(wiphy, ndev, key_idx, mac_addr, params);
+ 	else
+@@ -2050,6 +2052,9 @@ static s32 wland_cfg80211_del_key(struct wiphy *wiphy, struct net_device *ndev,
+ 	if (!check_vif_up(ifp->vif))
+ 		return -EIO;
+ 
++	if (ifp->vif->mode == WL_MODE_AP)
++		return wland_ap_del_key(ifp, key_idx, pairwise, mac_addr);
++
+ 	return err;
+ 
+ 	if (key_idx >= DOT11_MAX_DEFAULT_KEYS) {
+@@ -2091,6 +2096,9 @@ static s32 wland_cfg80211_get_key(struct wiphy *wiphy, struct net_device *ndev,
+ 	if (!check_vif_up(ifp->vif))
+ 		return -EIO;
+ 
++	if (ifp->vif->mode == WL_MODE_AP)
++		return -EOPNOTSUPP;
++
+ 	memset(&params, 0, sizeof(params));
+ 
+ 	err = wland_fil_iovar_data_get(ifp, "wsec", &wsec, sizeof(wsec));
+@@ -2186,36 +2194,7 @@ static s32 wland_cfg80211_get_station(struct wiphy *wiphy, struct net_device *nd
+ 		return -EIO;
+ 
+ 	if (ifp->vif->mode == WL_MODE_AP) {
+-		struct wland_sta_info_le *sta_info_le;
+-		sta_info_le =
+-			kmalloc(sizeof(struct wland_sta_info_le), GFP_ATOMIC);
+-		if (!sta_info_le) {
+-			WLAND_ERR("kmalloc sta_info_le failed\n");
+-			return -1;
+-		}
+-
+-		memcpy(sta_info_le, mac, ETH_ALEN);
+-
+-		err = wland_fil_iovar_data_get(ifp, "sta_info", sta_info_le,
+-			sizeof(struct wland_sta_info_le));
+-		if (err < 0) {
+-			WLAND_ERR("GET STA INFO failed, %d\n", err);
+-			kfree(sta_info_le);
+-			goto done;
+-		}
+-
+-		sinfo->filled = BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+-
+-		sinfo->inactive_time = le32_to_cpu(sta_info_le->idle) * 1000;
+-
+-		if (le32_to_cpu(sta_info_le->flags) & WLAND_STA_ASSOC) {
+-			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME);
+-			sinfo->connected_time = le32_to_cpu(sta_info_le->in);
+-		}
+-		WLAND_DBG(CFG80211, TRACE,
+-			"STA idle time : %d ms, connected time :%d sec\n",
+-			sinfo->inactive_time, sinfo->connected_time);
+-		kfree(sta_info_le);
++		err = wland_ap_get_station(ifp, mac, sinfo);
+ 	} else if (ifp->vif->mode == WL_MODE_BSS) {
+ 		if (!test_bit(VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+ 			WLAND_ERR
+@@ -3570,221 +3549,6 @@ static int wland_cfg80211_sched_scan_stop(struct wiphy *wiphy,
+ 	return 0;
+ }
+ 
+-static bool wland_valid_wpa_oui(u8 * oui, bool is_rsn_ie)
+-{
+-	if (is_rsn_ie)
+-		return (memcmp(oui, RSN_OUI, TLV_OUI_LEN) == 0);
+-
+-	return (memcmp(oui, WPA_OUI, TLV_OUI_LEN) == 0);
+-}
+-
+-static s32 wland_configure_wpaie(struct net_device *ndev,
+-	struct wland_vs_tlv *wpa_ie, bool is_rsn_ie)
+-{
+-	//struct wland_if               *ifp     = netdev_priv(ndev);
+-	struct wland_cfg80211_profile *profile = ndev_to_prof(ndev);
+-	u16 count, rsn_cap;
+-	s32 err = 0, len = 0;
+-	u32 i, wsec = 0, pval = 0, gval = 0, wpa_auth =
+-		0, offset, wme_bss_disable, auth = OPEN_SYSTEM;
+-	u8 *data;
+-
+-	WLAND_DBG(CFG80211, TRACE, "Enter\n");
+-
+-	if (wpa_ie == NULL)
+-		goto exit;
+-
+-	len = wpa_ie->len + TLV_HDR_LEN;
+-	data = (u8 *) wpa_ie;
+-	offset = TLV_HDR_LEN;
+-
+-	if (!is_rsn_ie)
+-		offset += VS_IE_FIXED_HDR_LEN;
+-	else
+-		offset += WPA_IE_VERSION_LEN;
+-
+-	/*
+-	 * check for multicast cipher suite
+-	 */
+-	if (offset + WPA_IE_MIN_OUI_LEN > len) {
+-		err = -EINVAL;
+-		WLAND_ERR("no multicast cipher suite\n");
+-		goto exit;
+-	}
+-
+-	if (!wland_valid_wpa_oui(&data[offset], is_rsn_ie)) {
+-		err = -EINVAL;
+-		WLAND_ERR("ivalid OUI\n");
+-		goto exit;
+-	}
+-	offset += TLV_OUI_LEN;
+-
+-	/*
+-	 * pick up multicast cipher
+-	 */
+-	switch (data[offset]) {
+-	case WPA_CIPHER_NONE:
+-		WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_NONE\n");
+-		gval = 0;
+-		break;
+-	case WPA_CIPHER_WEP_40:
+-		WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_WEP_40\n");
+-	case WPA_CIPHER_WEP_104:
+-		WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_WEP_104\n");
+-		gval = WEP_ENABLED;
+-		break;
+-	case WPA_CIPHER_TKIP:
+-		WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_TKIP\n");
+-		gval = TKIP_ENABLED;
+-		break;
+-	case WPA_CIPHER_AES_CCM:
+-		WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_AES_CCM\n");
+-		gval = AES_ENABLED;
+-		break;
+-#ifdef WLAND_WAPI_SUPPORT
+-	case WAPI_CIPHER_SMS4:
+-		WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_NONE\n");
+-		gval = SMS4_ENABLED;
+-		break;
+-#endif /*WLAND_WAPI_SUPPORT */
+-	default:
+-		err = -EINVAL;
+-		WLAND_ERR("Invalid multi cast cipher info\n");
+-		goto exit;
+-	}
+-
+-	offset++;
+-	/*
+-	 * walk thru unicast cipher list and pick up what we recognize
+-	 */
+-	count = data[offset] + (data[offset + 1] << 8);
+-	offset += WPA_IE_SUITE_COUNT_LEN;
+-	/*
+-	 * Check for unicast suite(s)
+-	 */
+-	if (offset + (WPA_IE_MIN_OUI_LEN * count) > len) {
+-		err = -EINVAL;
+-		WLAND_ERR("no unicast cipher suite\n");
+-		goto exit;
+-	}
+-
+-	for (i = 0; i < count; i++) {
+-		if (!wland_valid_wpa_oui(&data[offset], is_rsn_ie)) {
+-			err = -EINVAL;
+-			WLAND_ERR("ivalid OUI\n");
+-			goto exit;
+-		}
+-		offset += TLV_OUI_LEN;
+-		switch (data[offset]) {
+-		case WPA_CIPHER_NONE:
+-			WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_NONE\n");
+-			break;
+-		case WPA_CIPHER_WEP_40:
+-			WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_WEP_40\n");
+-		case WPA_CIPHER_WEP_104:
+-			WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_WEP_104\n");
+-			pval |= WEP_ENABLED;
+-			break;
+-		case WPA_CIPHER_TKIP:
+-			WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_TKIP\n");
+-			pval |= TKIP_ENABLED;
+-			break;
+-		case WPA_CIPHER_AES_CCM:
+-			WLAND_DBG(CFG80211, TRACE, "WPA_CIPHER_AES_CCM\n");
+-			pval |= AES_ENABLED;
+-			break;
+-#ifdef WLAND_WAPI_SUPPORT
+-		case WAPI_CIPHER_SMS4:
+-			WLAND_DBG(CFG80211, TRACE, "WAPI_CIPHER_SMS4\n");
+-			pval |= SMS4_ENABLED;
+-			break;
+-#endif /*WLAND_WAPI_SUPPORT */
+-		default:
+-			WLAND_ERR("Ivalid unicast security info\n");
+-		}
+-		offset++;
+-	}
+-	/*
+-	 * walk thru auth management suite list and pick up what we recognize
+-	 */
+-	count = data[offset] + (data[offset + 1] << 8);
+-	offset += WPA_IE_SUITE_COUNT_LEN;
+-
+-	/*
+-	 * Check for auth key management suite(s)
+-	 */
+-	if (offset + (WPA_IE_MIN_OUI_LEN * count) > len) {
+-		err = -EINVAL;
+-		WLAND_ERR("no auth key mgmt suite\n");
+-		goto exit;
+-	}
+-
+-	for (i = 0; i < count; i++) {
+-		if (!wland_valid_wpa_oui(&data[offset], is_rsn_ie)) {
+-			err = -EINVAL;
+-			WLAND_ERR("ivalid OUI\n");
+-			goto exit;
+-		}
+-		offset += TLV_OUI_LEN;
+-		switch (data[offset]) {
+-		case RSN_AKM_NONE:
+-			WLAND_DBG(CFG80211, TRACE, "RSN_AKM_NONE\n");
+-			wpa_auth |= WPA_AUTH_NONE;
+-			break;
+-		case RSN_AKM_UNSPECIFIED:
+-			WLAND_DBG(CFG80211, TRACE, "RSN_AKM_UNSPECIFIED\n");
+-			is_rsn_ie ? (wpa_auth |=
+-				WPA2_AUTH_UNSPECIFIED) : (wpa_auth |=
+-				WPA_AUTH_UNSPECIFIED);
+-			break;
+-		case RSN_AKM_PSK:
+-			WLAND_DBG(CFG80211, TRACE, "RSN_AKM_PSK\n");
+-			is_rsn_ie ? (wpa_auth |= WPA2_AUTH_PSK) : (wpa_auth |=
+-				WPA_AUTH_PSK);
+-			break;
+-		default:
+-			WLAND_ERR("Ivalid key mgmt info\n");
+-		}
+-		offset++;
+-	}
+-
+-	if (is_rsn_ie) {
+-		wme_bss_disable = 1;
+-		if ((offset + RSN_CAP_LEN) <= len) {
+-			rsn_cap = data[offset] + (data[offset + 1] << 8);
+-			profile->rsn_cap = (rsn_cap >> 2) & 0x03;
+-			WLAND_DBG(CFG80211, DEBUG, "profile->rsn_cap: 0x%02x\n",
+-				profile->rsn_cap);
+-			if (rsn_cap & RSN_CAP_PTK_REPLAY_CNTR_MASK)
+-				wme_bss_disable = 0;
+-		}
+-#if 0
+-		/*
+-		 * set wme_bss_disable to sync RSN Capabilities
+-		 */
+-		err = wland_fil_iovar_data_set(ifp, "wme_bss_disable",
+-			&wme_bss_disable, sizeof(wme_bss_disable));
+-		if (err < 0) {
+-			WLAND_ERR("wme_bss_disable error %d\n", err);
+-			goto exit;
+-		}
+-#endif
+-	}
+-	/*
+-	 * FOR WPS , set SES_OW_ENABLED
+-	 */
+-	wsec = (pval | gval | SES_OW_ENABLED);
+-
+-	//profile->sec.firmware_autype= auth;
+-	//profile->sec.wpa_auth       = wpa_auth;
+-	//profile->sec.auth_type      = wsec;
+-
+-exit:
+-	WLAND_DBG(CFG80211, TRACE, "Done(auth:%d,wpa_auth:%d,wsec:%d,err:%d)\n",
+-		auth, wpa_auth, wsec, err);
+-	return err;
+-}
+-
+ static s32 wland_parse_vndr_ies(const u8 * vndr_ie_buf, u32 vndr_ie_len,
+ 	struct parsed_vndr_ies *vndr_ies)
+ {
+@@ -4079,838 +3843,6 @@ s32 wland_vif_clear_mgmt_ies(struct wland_cfg80211_vif * vif)
+ 	return 0;
+ }
+ 
+-#if  LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0)
+-static s32 wland_cfg80211_modify_beacon(struct wiphy *wiphy, struct net_device *ndev,
+-	struct beacon_parameters *info)
+-{
+-	struct wland_if *ifp = netdev_priv(ndev);
+-	struct wland_tlv *ssid_ie;
+-	struct wland_ssid_le ssid_le;
+-	struct wland_tlv *rsn_ie;
+-	struct wland_vs_tlv *wpa_ie;
+-	struct wland_join_params join_params;
+-	enum nl80211_iftype dev_role;
+-	struct wland_fil_bss_enable_le bss_enable;
+-	s32 ie_offset, err = -EPERM;
+-
+-	dev_role = ifp->vif->wdev.iftype;
+-
+-	memset(&ssid_le, 0, sizeof(ssid_le));
+-
+-	WLAND_DBG(CFG80211, TRACE,
+-		"interval:(%d),dtim_period:(%d),head_len:(%d),tail_len:(%d)\n",
+-		info->interval, info->dtim_period, info->head_len,
+-		info->tail_len);
+-
+-	//WLAND_DUMP(CFG80211, info->head, 128, "beacon_parameters,len:%Zu\n", (info->tail - info->head));
+-
+-	/*
+-	 * find the SSID
+-	 */
+-	ie_offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
+-	ssid_ie =
+-		wland_parse_tlvs((u8 *) & info->head[ie_offset],
+-		info->head_len - ie_offset, WLAN_EID_SSID);
+-	if (!ssid_ie)
+-		return -EINVAL;
+-
+-	memcpy(ssid_le.SSID, ssid_ie->data, ssid_ie->len);
+-	ssid_le.SSID_len = cpu_to_le32(ssid_ie->len);
+-
+-	WLAND_DBG(CFG80211, TRACE, "SSID is (%s) in Head\n", ssid_le.SSID);
+-
+-	/*
+-	 * find the RSN_IE
+-	 */
+-	rsn_ie = wland_parse_tlvs((u8 *) info->tail, info->tail_len,
+-		WLAN_EID_RSN);
+-
+-	/*
+-	 * find the WPA_IE
+-	 */
+-	wpa_ie = wland_find_wpaie((u8 *) info->tail, info->tail_len);
+-
+-	if ((wpa_ie != NULL || rsn_ie != NULL)) {
+-		WLAND_DBG(CFG80211, TRACE, "WPA(2) IE is found\n");
+-
+-		if (wpa_ie != NULL) {
+-			/*
+-			 * WPA IE
+-			 */
+-			err = wland_configure_wpaie(ndev, wpa_ie, false);
+-			if (err < 0)
+-				goto exit;
+-		} else {
+-			/*
+-			 * RSN IE
+-			 */
+-			err = wland_configure_wpaie(ndev,
+-				(struct wland_vs_tlv *) rsn_ie, true);
+-			if (err < 0)
+-				goto exit;
+-		}
+-	} else {
+-		WLAND_DBG(CFG80211, TRACE, "No WPA(2) IEs found\n");
+-	}
+-
+-	/*
+-	 * Set BI and DTIM period
+-	 */
+-	if (info->interval) {
+-		err = wland_fil_set_cmd_data(ifp, WID_BEACON_INTERVAL,
+-			&info->interval, sizeof(info->interval));
+-		if (err < 0) {
+-			WLAND_ERR("Beacon Interval Set Error, %d\n", err);
+-			goto exit;
+-		}
+-	}
+-	if (info->dtim_period) {
+-		err = wland_fil_set_cmd_data(ifp, WID_DTIM_PERIOD,
+-			&info->dtim_period, sizeof(info->dtim_period));
+-		if (err < 0) {
+-			WLAND_ERR("DTIM Interval Set Error, %d\n", err);
+-			goto exit;
+-		}
+-	}
+-
+-exit:
+-	WLAND_DBG(CFG80211, TRACE, "ADD/SET beacon done(err:%d)\n", err);
+-
+-	return err;
+-}
+-#else /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0) */
+-
+-#ifdef STRUCT_REF
+-
+-/**
+- * struct cfg80211_beacon_data - beacon data
+- * @head: head portion of beacon (before TIM IE)
+- *     or %NULL if not changed
+- * @tail: tail portion of beacon (after TIM IE)
+- *     or %NULL if not changed
+- * @head_len: length of @head
+- * @tail_len: length of @tail
+- * @beacon_ies: extra information element(s) to add into Beacon frames or %NULL
+- * @beacon_ies_len: length of beacon_ies in octets
+- * @proberesp_ies: extra information element(s) to add into Probe Response
+- *	frames or %NULL
+- * @proberesp_ies_len: length of proberesp_ies in octets
+- * @assocresp_ies: extra information element(s) to add into (Re)Association
+- *	Response frames or %NULL
+- * @assocresp_ies_len: length of assocresp_ies in octets
+- * @probe_resp_len: length of probe response template (@probe_resp)
+- * @probe_resp: probe response template (AP mode only)
+- */
+-struct cfg80211_beacon_data {
+-	const u8 *head, *tail;
+-	const u8 *beacon_ies;
+-	const u8 *proberesp_ies;
+-	const u8 *assocresp_ies;
+-	const u8 *probe_resp;
+-
+-	size_t head_len, tail_len;
+-	size_t beacon_ies_len;
+-	size_t proberesp_ies_len;
+-	size_t assocresp_ies_len;
+-	size_t probe_resp_len;
+-};
+-
+-/**
+- * struct cfg80211_crypto_settings - Crypto settings
+- * @wpa_versions: indicates which, if any, WPA versions are enabled
+- *	(from enum nl80211_wpa_versions)
+- * @cipher_group: group key cipher suite (or 0 if unset)
+- * @n_ciphers_pairwise: number of AP supported unicast ciphers
+- * @ciphers_pairwise: unicast key cipher suites
+- * @n_akm_suites: number of AKM suites
+- * @akm_suites: AKM suites
+- * @control_port: Whether user space controls IEEE 802.1X port, i.e.,
+- *	sets/clears %NL80211_STA_FLAG_AUTHORIZED. If true, the driver is
+- *	required to assume that the port is unauthorized until authorized by
+- *	user space. Otherwise, port is marked authorized by default.
+- * @control_port_ethertype: the control port protocol that should be
+- *	allowed through even on unauthorized ports
+- * @control_port_no_encrypt: TRUE to prevent encryption of control port
+- *	protocol frames.
+- */
+-struct cfg80211_crypto_settings {
+-	u32 wpa_versions;
+-	u32 cipher_group;
+-	int n_ciphers_pairwise;
+-	u32 ciphers_pairwise[NL80211_MAX_NR_CIPHER_SUITES];
+-	int n_akm_suites;
+-	u32 akm_suites[NL80211_MAX_NR_AKM_SUITES];
+-	bool control_port;
+-	__be16 control_port_ethertype;
+-	bool control_port_no_encrypt;
+-};
+-
+-/**
+- * enum nl80211_hidden_ssid - values for %NL80211_ATTR_HIDDEN_SSID
+- * @NL80211_HIDDEN_SSID_NOT_IN_USE: do not hide SSID (i.e., broadcast it in
+- *	Beacon frames)
+- * @NL80211_HIDDEN_SSID_ZERO_LEN: hide SSID by using zero-length SSID element
+- *	in Beacon frames
+- * @NL80211_HIDDEN_SSID_ZERO_CONTENTS: hide SSID by using correct length of SSID
+- *	element in Beacon frames but zero out each byte in the SSID
+- */
+-enum nl80211_hidden_ssid {
+-	NL80211_HIDDEN_SSID_NOT_IN_USE,
+-	NL80211_HIDDEN_SSID_ZERO_LEN,
+-	NL80211_HIDDEN_SSID_ZERO_CONTENTS
+-};
+-
+-/**
+- * enum nl80211_auth_type - AuthenticationType
+- *
+- * @NL80211_AUTHTYPE_OPEN_SYSTEM: Open System authentication
+- * @NL80211_AUTHTYPE_SHARED_KEY: Shared Key authentication (WEP only)
+- * @NL80211_AUTHTYPE_FT: Fast BSS Transition (IEEE 802.11r)
+- * @NL80211_AUTHTYPE_NETWORK_EAP: Network EAP (some Cisco APs and mainly LEAP)
+- * @__NL80211_AUTHTYPE_NUM: internal
+- * @NL80211_AUTHTYPE_MAX: maximum valid auth algorithm
+- * @NL80211_AUTHTYPE_AUTOMATIC: determine automatically (if necessary by
+- *	trying multiple times); this is invalid in netlink -- leave out
+- *	the attribute for this on CONNECT commands.
+- */
+-enum nl80211_auth_type {
+-	NL80211_AUTHTYPE_OPEN_SYSTEM,
+-	NL80211_AUTHTYPE_SHARED_KEY,
+-	NL80211_AUTHTYPE_FT,
+-	NL80211_AUTHTYPE_NETWORK_EAP,
+-
+-	/*
+-	 * keep last
+-	 */
+-	__NL80211_AUTHTYPE_NUM,
+-	NL80211_AUTHTYPE_MAX = __NL80211_AUTHTYPE_NUM - 1,
+-	NL80211_AUTHTYPE_AUTOMATIC
+-};
+-
+-/**
+- * struct cfg80211_ap_settings - AP configuration
+- *
+- * Used to configure an AP interface.
+- *
+- * @beacon: beacon data
+- * @beacon_interval: beacon interval
+- * @dtim_period: DTIM period
+- * @ssid: SSID to be used in the BSS (note: may be %NULL if not provided from
+- *	user space)
+- * @ssid_len: length of @ssid
+- * @hidden_ssid: whether to hide the SSID in Beacon/Probe Response frames
+- * @crypto: crypto settings
+- * @privacy: the BSS uses privacy
+- * @auth_type: Authentication type (algorithm)
+- * @inactivity_timeout: time in seconds to determine station's inactivity.
+- */
+-struct cfg80211_ap_settings {
+-	struct cfg80211_beacon_data beacon;
+-
+-	int beacon_interval, dtim_period;
+-	const u8 *ssid;
+-	size_t ssid_len;
+-	enum nl80211_hidden_ssid hidden_ssid;
+-	struct cfg80211_crypto_settings crypto;
+-	bool privacy;
+-	enum nl80211_auth_type auth_type;
+-	int inactivity_timeout;
+-};
+-#endif /* STRUCT_REF */
+-
+-s32 cfg80211_parse_ap_settings(struct net_device *ndev,
+-	struct cfg80211_ap_settings *settings)
+-{
+-	s32 err = 0;
+-	struct wland_cfg80211_profile *profile = ndev_to_prof(ndev);
+-
+-	WLAND_DBG(CFG80211, DEBUG, "Enter\n");
+-	profile->sec.security = NO_ENCRYPT;
+-	profile->sec.firmware_autype = ANY;
+-
+-	if (settings->crypto.cipher_group != NO_ENCRYPT) {
+-		int i;
+-
+-		WLAND_DBG(CFG80211, DEBUG, "ENCRYPT\n");
+-
+-		profile->sec.security = ENCRYPT_ENABLED;
+-
+-		/*
+-		 * To determine the u8security value, first we check the group cipher suite then {in case of WPA or WPA2}
+-		 * we will add to it the pairwise cipher suite(s)
+-		 */
+-		if (settings->crypto.wpa_versions & NL80211_WPA_VERSION_2) {
+-			WLAND_DBG(CFG80211, DEBUG, "WPA_VERSION_2\n");
+-			profile->sec.firmware_autype = OPEN_SYSTEM;
+-			profile->sec.security |= WPA2;
+-		} else if (settings->
+-			crypto.wpa_versions & NL80211_WPA_VERSION_1) {
+-			WLAND_DBG(CFG80211, DEBUG, "WPA_VERSION_1\n");
+-
+-			profile->sec.firmware_autype = OPEN_SYSTEM;
+-			profile->sec.security |= WPA;
+-		} else {
+-			profile->sec.firmware_autype = SHARED_KEY;
+-			WLAND_DBG(CFG80211, DEBUG, "Default\n");
+-			goto done;
+-		}
+-
+-		for (i = 0; i < settings->crypto.n_ciphers_pairwise; i++) {
+-			if (settings->crypto.ciphers_pairwise[i] ==
+-				WLAN_CIPHER_SUITE_TKIP) {
+-				profile->sec.security |= TKIP;
+-				WLAND_DBG(CFG80211, DEBUG, "TKIP\n");
+-			} else if (settings->crypto.ciphers_pairwise[i] ==
+-				WLAN_CIPHER_SUITE_CCMP) {
+-				profile->sec.security |= AES;
+-				WLAND_DBG(CFG80211, DEBUG, "AES\n");
+-			}
+-		}
+-	} else {
+-		WLAND_DBG(CFG80211, DEBUG, "NO_ENCRYPT\n");
+-		profile->sec.firmware_autype = OPEN_SYSTEM;
+-	}
+-
+-done:
+-	WLAND_DBG(CFG80211, DEBUG, "Done(err:%d)\n", err);
+-
+-	return err;
+-}
+-
+-static s32 wland_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+-	struct cfg80211_ap_settings *settings)
+-{
+-	struct wland_if *ifp = netdev_priv(ndev);
+-	struct wland_cfg80211_profile *profile = ndev_to_prof(ndev);
+-	struct wland_tlv *ssid_ie;
+-	struct wland_tlv *rsn_ie;
+-	struct wland_vs_tlv *wpa_ie;
+-	enum nl80211_iftype dev_role;
+-	s32 ie_offset, err = -EPERM;
+-
+-	WLAND_DBG(CFG80211, DEBUG, "ssid=%s(%zu), "
+-		"auth_type=%d, "
+-		"inactivity_timeout=%d, "
+-		"beacon_interval=%d, "
+-		"dtim_period=%d, "
+-		"hidden_ssid=%d, "
+-		"auth_type=%d "
+-		"crypto->wpa_versions=%d\n",
+-		settings->ssid,
+-		settings->ssid_len,
+-		settings->auth_type,
+-		settings->inactivity_timeout,
+-		settings->beacon_interval,
+-		settings->dtim_period,
+-		settings->hidden_ssid,
+-		settings->auth_type, settings->crypto.wpa_versions);
+-
+-	/*
+-	 * Show AP settings
+-	 */
+-	WLAND_DBG(CFG80211, DEBUG,
+-		"\n"
+-		"BeaconIEs  (%p) BeaconIEsLen  (%u)\n"
+-		"ProbeRspIEs(%p) ProbeRspIEsLen(%u)\n"
+-		"AssocRspIEs(%p) AssocRspIEs   (%u)\n"
+-		"ProbeResp  (%p) ProbeResp     (%u)\n"
+-		"Head       (%p) HeadLen       (%u)\n"
+-		"Tail       (%p) TailLen       (%u)\n"
+-		"BeaconInterval: %dTU\n"
+-		"DTIM Period   : %d\n"
+-		"SSID          : '%s' Len(%uB)\n"
+-		"Hidden SSID   : %u\n"
+-		"Crypto:\n"
+-		"  wpa_versions = %u\n"
+-		"  cipher_group = %02X-%02X-%02X-%02X\n"
+-		"  n_ciphers_pairwise = %d %02X-%02X-%02X-%02X\n"
+-		"  n_akm_suites = %d %02X-%02X-%02X-%02X\n"
+-		"Privacy       : %u\n"
+-		"Auth Type     : %u\n"
+-		"InactiveTime  : %d\n",
+-		settings->beacon.beacon_ies, settings->beacon.beacon_ies_len,
+-		settings->beacon.proberesp_ies,
+-		settings->beacon.proberesp_ies_len,
+-		settings->beacon.assocresp_ies,
+-		settings->beacon.assocresp_ies_len, settings->beacon.probe_resp,
+-		settings->beacon.probe_resp_len, settings->beacon.head,
+-		settings->beacon.head_len, settings->beacon.tail,
+-		settings->beacon.tail_len, settings->beacon_interval,
+-		settings->dtim_period, (const char *) settings->ssid,
+-		settings->ssid_len, settings->hidden_ssid,
+-		settings->crypto.wpa_versions,
+-		(settings->crypto.cipher_group >> 24) & 0xFF,
+-		(settings->crypto.cipher_group >> 16) & 0xFF,
+-		(settings->crypto.cipher_group >> 8) & 0xFF,
+-		settings->crypto.cipher_group & 0xFF,
+-		settings->crypto.n_ciphers_pairwise,
+-		(settings->crypto.ciphers_pairwise[0] >> 24) & 0xFF,
+-		(settings->crypto.ciphers_pairwise[0] >> 16) & 0xFF,
+-		(settings->crypto.ciphers_pairwise[0] >> 8) & 0xFF,
+-		settings->crypto.ciphers_pairwise[0] & 0xFF,
+-		settings->crypto.n_akm_suites,
+-		(settings->crypto.akm_suites[0] >> 24) & 0xFF,
+-		(settings->crypto.akm_suites[0] >> 16) & 0xFF,
+-		(settings->crypto.akm_suites[0] >> 8) & 0xFF,
+-		settings->crypto.akm_suites[0] & 0xFF, settings->privacy,
+-		settings->auth_type, settings->inactivity_timeout);
+-
+-	if (settings->beacon.beacon_ies && settings->beacon.beacon_ies_len) {
+-		WLAND_DUMP(RX_NETEVENT,
+-			settings->beacon.beacon_ies,
+-			settings->beacon.beacon_ies_len,
+-			"Beacon IEs(len %u):\n",
+-			settings->beacon.beacon_ies_len);
+-	}
+-
+-	if (settings->beacon.proberesp_ies
+-		&& settings->beacon.proberesp_ies_len) {
+-		WLAND_DUMP(RX_NETEVENT, settings->beacon.proberesp_ies,
+-			settings->beacon.proberesp_ies_len,
+-			"Probe Response IEs(len %u):\n",
+-			settings->beacon.proberesp_ies_len);
+-	}
+-
+-	if (settings->beacon.assocresp_ies
+-		&& settings->beacon.assocresp_ies_len) {
+-		WLAND_DUMP(RX_NETEVENT, settings->beacon.assocresp_ies,
+-			settings->beacon.assocresp_ies_len,
+-			"Associate Response IEs(len %u):\n",
+-			settings->beacon.assocresp_ies_len);
+-	}
+-
+-	if (settings->beacon.probe_resp && settings->beacon.probe_resp_len) {
+-		WLAND_DUMP(RX_NETEVENT,
+-			settings->beacon.probe_resp,
+-			settings->beacon.probe_resp_len,
+-			"Probe Response (len %u):\n",
+-			settings->beacon.probe_resp_len);
+-	}
+-
+-	if (settings->beacon.head && settings->beacon.head_len) {
+-		WLAND_DUMP(RX_NETEVENT,
+-			settings->beacon.head, settings->beacon.head_len,
+-			"Head (len %u):\n", settings->beacon.head_len);
+-	}
+-
+-	if (settings->beacon.tail && settings->beacon.tail_len) {
+-		WLAND_DUMP(RX_NETEVENT,
+-			settings->beacon.tail, settings->beacon.tail_len,
+-			"Tail (len %u):\n", settings->beacon.tail_len);
+-	}
+-
+-	dev_role = ifp->vif->wdev.iftype;
+-
+-	memset(&profile->ssid, '\0', sizeof(struct wland_ssid));
+-
+-	//SSID and SSID_len
+-	if (settings->ssid == NULL || settings->ssid_len == 0) {
+-		ie_offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
+-		ssid_ie =
+-			wland_parse_tlvs((u8 *) & settings->
+-			beacon.head[ie_offset],
+-			settings->beacon.head_len - ie_offset, WLAN_EID_SSID);
+-		if (!ssid_ie)
+-			return -EINVAL;
+-
+-		memcpy(profile->ssid.SSID, ssid_ie->data, ssid_ie->len);
+-		profile->ssid.SSID_len = ssid_ie->len;
+-
+-	} else {
+-		memcpy(profile->ssid.SSID, settings->ssid, settings->ssid_len);
+-		profile->ssid.SSID_len = settings->ssid_len;
+-	}
+-
+-	//beacon_interval and dtim_period
+-	/*
+-	 * store beacon interval and dtim period
+-	 */
+-	profile->beacon = settings->beacon_interval;
+-	profile->dtim = settings->dtim_period;
+-
+-	WLAND_DBG(CFG80211, TRACE, "SSID is (%s,SSIDLEN:%d) in Head\n",
+-		profile->ssid.SSID, profile->ssid.SSID_len);
+-
+-	/*
+-	 * find the RSN_IE
+-	 */
+-	rsn_ie = wland_parse_tlvs((u8 *) settings->beacon.tail,
+-		settings->beacon.tail_len, WLAN_EID_RSN);
+-
+-	/*
+-	 * find the WPA_IE
+-	 */
+-	wpa_ie = wland_find_wpaie((u8 *) settings->beacon.tail,
+-		settings->beacon.tail_len);
+-
+-	if ((wpa_ie != NULL || rsn_ie != NULL)) {
+-		WLAND_DBG(CFG80211, TRACE, "WPA(2) IE is found\n");
+-
+-		if (wpa_ie != NULL) {
+-			/*
+-			 * WPA IE
+-			 */
+-			WLAND_DBG(CFG80211, TRACE, "WPA IE\n");
+-			err = wland_configure_wpaie(ndev, wpa_ie, false);
+-			if (err < 0)
+-				goto exit;
+-		} else {
+-			/*
+-			 * RSN IE
+-			 */
+-			WLAND_DBG(CFG80211, TRACE, "RSN IE\n");
+-			err = wland_configure_wpaie(ndev,
+-				(struct wland_vs_tlv *) rsn_ie, true);
+-			if (err < 0)
+-				goto exit;
+-		}
+-	} else {
+-		WLAND_DBG(CFG80211, TRACE, "No WPA(2) IEs found\n");
+-	}
+-#if 0
+-	/*
+-	 * Set Beacon IEs to FW
+-	 */
+-	err = wland_vif_set_mgmt_ie(ifp->vif, WLAND_VNDR_IE_BEACON_FLAG,
+-		settings->beacon.tail, settings->beacon.tail_len);
+-	if (err) {
+-		WLAND_ERR("Set Beacon IE Failed\n");
+-		return err;
+-	}
+-
+-	WLAND_DBG(CFG80211, TRACE, "Applied Vndr IEs for Beacon\n");
+-
+-	/*
+-	 * Set Probe Response IEs to FW
+-	 */
+-	err = wland_vif_set_mgmt_ie(ifp->vif, WLAND_VNDR_IE_PRBRSP_FLAG,
+-		settings->beacon.proberesp_ies,
+-		settings->beacon.proberesp_ies_len);
+-	if (err)
+-		WLAND_ERR("Set Probe Resp IE Failed\n");
+-	else
+-		WLAND_DBG(CFG80211, TRACE, "Applied Vndr IEs for Probe Resp\n");
+-#endif
+-
+-	if (cfg80211_parse_ap_settings(ndev, settings)) {
+-		WLAND_ERR("cfg80211_parse_ap_settings error!\n");
+-		goto exit;
+-	}
+-
+-	if (dev_role == NL80211_IFTYPE_AP) {
+-		err = wland_start_ap_set(ifp, profile, false);
+-
+-		WLAND_DBG(CFG80211, TRACE, "AP mode configuration complete\n");
+-	} else {
+-		err = wland_start_ap_set(ifp, profile, true);
+-
+-		WLAND_DBG(CFG80211, TRACE, "GO mode configuration complete\n");
+-	}
+-
+-	clear_bit(VIF_STATUS_AP_CREATING, &ifp->vif->sme_state);
+-	set_bit(VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
+-
+-exit:
+-	WLAND_DBG(CFG80211, TRACE, "Done(err:%d)\n", err);
+-
+-	return err;
+-}
+-
+-static int wland_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
+-	unsigned int link_id)
+-{
+-	struct wland_if *ifp = netdev_priv(ndev);
+-	s32 err = 0;
+-
+-	WLAND_DBG(CFG80211, TRACE, "Enter\n");
+-
+-	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_AP) {
+-		struct wland_join_params join_params;
+-
+-		/*
+-		 * Due to most likely deauths outstanding we sleep first to make sure they get processed by fw.
+-		 */
+-		memset(&join_params, 0, sizeof(join_params));
+-
+-		err = wland_fil_iovar_data_set(ifp, "set_ssid", &join_params,
+-			sizeof(join_params));
+-		if (err < 0)
+-			WLAND_ERR("SET SSID error:%d\n", err);
+-	} else {
+-		struct wland_fil_bss_enable_le bss_enable;
+-
+-		bss_enable.bsscfg_idx = cpu_to_le32(ifp->bssidx);
+-		bss_enable.enable = cpu_to_le32(0);
+-
+-		err = wland_fil_iovar_data_set(ifp, "bss", &bss_enable,
+-			sizeof(bss_enable));
+-		if (err < 0)
+-			WLAND_ERR("bss_enable config failed:%d\n", err);
+-	}
+-
+-	set_bit(VIF_STATUS_AP_CREATING, &ifp->vif->sme_state);
+-	clear_bit(VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
+-
+-	WLAND_DBG(CFG80211, TRACE, "Done(err:%d)\n", err);
+-	return err;
+-}
+-
+-static s32 wland_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *ndev,
+-	struct cfg80211_ap_update *update)
+-{
+-	struct cfg80211_beacon_data *info = &update->beacon;
+-	s32 err = 0;
+-	struct wland_if *ifp = netdev_priv(ndev);
+-
+-	WLAND_DBG(CFG80211, TRACE, "Enter\n");
+-
+-	/*
+-	 * Set Beacon IEs to FW
+-	 */
+-	err = wland_vif_set_mgmt_ie(ifp->vif, WLAND_VNDR_IE_BEACON_FLAG,
+-		info->tail, info->tail_len);
+-	if (err) {
+-		WLAND_ERR("Set Beacon IE Failed\n");
+-		return err;
+-	}
+-
+-	WLAND_DBG(CFG80211, TRACE, "Applied Vndr IEs for Beacon\n");
+-
+-	/*
+-	 * Set Probe Response IEs to FW
+-	 */
+-	err = wland_vif_set_mgmt_ie(ifp->vif, WLAND_VNDR_IE_PRBRSP_FLAG,
+-		info->proberesp_ies, info->proberesp_ies_len);
+-	if (err)
+-		WLAND_ERR("Set Probe Resp IE Failed\n");
+-	else
+-		WLAND_DBG(CFG80211, TRACE, "Applied Vndr IEs for Probe Resp\n");
+-
+-	return err;
+-}
+-#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0) */
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0)
+-static int wland_cfg80211_del_station(struct wiphy *wiphy, struct net_device *ndev,
+-	struct station_del_parameters *params)
+-{
+-	const u8 *mac = params->mac;
+-#ifdef WLAND_P2P_SUPPORT
+-	struct wland_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+-#endif /* WLAND_P2P_SUPPORT */
+-	struct wland_if *ifp = netdev_priv(ndev);
+-	struct wland_scb_val_le scbval;
+-	s32 err = 0;
+-
+-	if (!mac) {
+-		WLAND_ERR("mac addr is NULL ignore it\n");
+-		return err;
+-	}
+-
+-	WLAND_DBG(CFG80211, TRACE, "Enter(%pM)\n", mac);
+-
+-#ifdef WLAND_P2P_SUPPORT
+-	if (ifp->vif == cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
+-		ifp = cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif->ifp;
+-#endif /* WLAND_P2P_SUPPORT */
+-
+-	if (!check_vif_up(ifp->vif))
+-		return -EIO;
+-
+-	memcpy(&scbval.ea, mac, ETH_ALEN);
+-
+-	scbval.val = cpu_to_le32(WLAN_REASON_DEAUTH_LEAVING);
+-
+-	err = wland_fil_iovar_data_set(ifp, "scb_default_for_reason", &scbval,
+-		sizeof(scbval));
+-
+-	WLAND_DBG(CFG80211, TRACE, "Done(err:%d)\n", err);
+-
+-	return err;
+-}
+-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0) */
+-
+-static void wland_cfg80211_mgmt_frame_register(struct wiphy *wiphy,
+-#if  LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-	struct wireless_dev *wdev,
+-#else				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	struct net_device *dev,
+-#endif				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	u16 frame_type, bool reg)
+-{
+-#if    LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-	struct wland_cfg80211_vif *vif =
+-		container_of(wdev, struct wland_cfg80211_vif, wdev);
+-#else /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	struct wland_cfg80211_vif *vif = ndev_to_vif(dev);
+-#endif /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	u16 mgmt_type = (frame_type & IEEE80211_FCTL_STYPE) >> 4;
+-
+-	WLAND_DBG(CFG80211, TRACE,
+-		"(frame_type: 0x%04x,reg:%x,mgmt_type:0x%x),Enter\n",
+-		frame_type, reg, mgmt_type);
+-
+-	if (reg)
+-		vif->mgmt_rx_reg |= BIT(mgmt_type);
+-	else
+-		vif->mgmt_rx_reg &= ~BIT(mgmt_type);
+-}
+-
+-static s32 wland_cfg80211_change_bss(struct wiphy *wiphy, struct net_device *dev,
+-	struct bss_parameters *params)
+-{
+-	WLAND_DBG(CFG80211, DEBUG,
+-		"Enter, change_bss cts:%x,preamble:%x,short_slot_time:%x.\n",
+-		params->use_cts_prot, params->use_short_preamble,
+-		params->use_short_slot_time);
+-
+-	return 0;
+-}
+-
+-static s32 wland_cfg80211_mgmt_tx(struct wiphy *wiphy,
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-	struct wireless_dev *wdev,
+-#else				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	struct net_device *ndev,
+-#endif				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	struct ieee80211_channel *channel, bool offchan,
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 10, 0)
+-	enum nl80211_channel_type channel_type, bool channel_type_vaild,
+-#endif
+-	unsigned int wait, const u8 * buf, size_t len,
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0)
+-	bool no_cck,
+-#endif				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0) */
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 3, 0)
+-	bool dont_wait_for_ack,
+-#endif				/*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 3, 0) */
+-	u64 * cookie)
+-{
+-#ifdef WLAND_P2P_SUPPORT
+-	struct wland_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+-#endif /* WLAND_P2P_SUPPORT */
+-	const struct ieee80211_mgmt *mgmt = (const struct ieee80211_mgmt *) buf;
+-	struct wland_fil_action_frame_le *action_frame;
+-	struct wland_fil_af_params_le *af_params;
+-	bool ack;
+-	s32 chan_nr, err = 0, ie_offset, ie_len;
+-	u32 freq;
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-	struct wland_cfg80211_vif *vif =
+-		container_of(wdev, struct wland_cfg80211_vif, wdev);
+-#else /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	struct wland_cfg80211_vif *vif = ndev_to_vif(ndev);;
+-#endif /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-
+-	WLAND_DBG(CFG80211, TRACE, "Enter\n");
+-
+-	*cookie = 0;
+-
+-	if (!ieee80211_is_mgmt(mgmt->frame_control)) {
+-		WLAND_ERR("Driver only allows MGMT packet type\n");
+-		return -EPERM;
+-	}
+-
+-	if (ieee80211_is_probe_resp(mgmt->frame_control)) {
+-		/*
+-		 * Right now the only reason to get a probe response
+-		 * is for p2p listen response or for p2p GO from
+-		 * wpa_supplicant. Unfortunately the probe is send
+-		 * on primary ndev, while dongle wants it on the p2p
+-		 * vif. Since this is only reason for a probe
+-		 * response to be sent, the vif is taken from cfg.
+-		 * If ever desired to send proberesp for non p2p
+-		 * response then data should be checked for
+-		 * "DIRECT-". Note in future supplicant will take
+-		 * dedicated p2p wdev to do this and then this 'hack'
+-		 * is not needed anymore.
+-		 */
+-		ie_offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
+-		ie_len = len - ie_offset;
+-
+-#ifdef WLAND_P2P_SUPPORT
+-		if (vif == cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif)
+-			vif = cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
+-#endif /* WLAND_P2P_SUPPORT */
+-		err = wland_vif_set_mgmt_ie(vif, WLAND_VNDR_IE_PRBRSP_FLAG,
+-			&buf[ie_offset], ie_len);
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-		cfg80211_mgmt_tx_status(wdev, *cookie, buf, len, true,
+-			GFP_KERNEL);
+-#else /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-		cfg80211_mgmt_tx_status(ndev, *cookie, buf, len, true,
+-			GFP_KERNEL);
+-#endif /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-	} else if (ieee80211_is_action(mgmt->frame_control)) {
+-		af_params = kzalloc(sizeof(*af_params), GFP_KERNEL);
+-		if (af_params == NULL) {
+-			WLAND_ERR("unable to allocate frame\n");
+-			err = -ENOMEM;
+-			goto exit;
+-		}
+-		action_frame = &af_params->action_frame;
+-		/*
+-		 * Add the packet Id
+-		 */
+-		action_frame->packet_id = cpu_to_le32(*cookie);
+-		/*
+-		 * Add BSSID
+-		 */
+-		memcpy(&action_frame->da[0], &mgmt->da[0], ETH_ALEN);
+-		memcpy(&af_params->bssid[0], &mgmt->bssid[0], ETH_ALEN);
+-		/*
+-		 * Add the length exepted for 802.11 header
+-		 */
+-		action_frame->len = cpu_to_le16(len - DOT11_MGMT_HDR_LEN);
+-		/*
+-		 * Add the channel. Use the one specified as parameter if any or
+-		 * * the current one (got from the firmware) otherwise
+-		 */
+-		if (channel)
+-			freq = channel->center_freq;
+-		else
+-			wland_fil_iovar_data_get(vif->ifp, "get_channel", &freq,
+-				sizeof(freq));
+-
+-		chan_nr = ieee80211_frequency_to_channel(freq);
+-		af_params->channel = cpu_to_le32(chan_nr);
+-
+-		memcpy(action_frame->data, &buf[DOT11_MGMT_HDR_LEN],
+-			le16_to_cpu(action_frame->len));
+-
+-		WLAND_DBG(CFG80211, TRACE,
+-			"Action frame, cookie=%lld, len=%d, freq=%d\n", *cookie,
+-			le16_to_cpu(action_frame->len), freq);
+-
+-#ifdef WLAND_P2P_SUPPORT
+-		ack = wland_p2p_send_action_frame(cfg, cfg_to_ndev(cfg),
+-			af_params);
+-#else /* WLAND_P2P_SUPPORT */
+-		ack = false;
+-#endif /* WLAND_P2P_SUPPORT */
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+-		cfg80211_mgmt_tx_status(wdev, *cookie, buf, len, ack,
+-			GFP_KERNEL);
+-#else /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-		cfg80211_mgmt_tx_status(ndev, *cookie, buf, len, ack,
+-			GFP_KERNEL);
+-#endif /*LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+-		kfree(af_params);
+-	} else {
+-		WLAND_DBG(CFG80211, TRACE, "Unhandled, fc=%04x\n",
+-			mgmt->frame_control);
+-		//WLAND_DUMP(CFG80211, buf, len, "payload, len=%Zu\n", len);
+-	}
+-
+-exit:
+-	WLAND_DBG(CFG80211, TRACE, "Done(err:%d)\n", err);
+-
+-	return err;
+-}
+-
+ #if 0
+ static s32 wland_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ #if    LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+@@ -5209,24 +4141,18 @@ static struct cfg80211_ops wl_cfg80211_ops = {
+ 	.set_pmksa = wland_cfg80211_set_pmksa,
+ 	.del_pmksa = wland_cfg80211_del_pmksa,
+ 	.flush_pmksa = wland_cfg80211_flush_pmksa,
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0)
+-	.set_beacon = wland_cfg80211_modify_beacon,
+-	.add_beacon = wland_cfg80211_modify_beacon,
+-	.del_beacon = wland_cfg80211_modify_beacon,
+-#else /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0) */
+-	.start_ap = wland_cfg80211_start_ap,
+-	.stop_ap = wland_cfg80211_stop_ap,
+-	.change_beacon = wland_cfg80211_change_beacon,
+-#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0) */
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0)
+-	.del_station = wland_cfg80211_del_station,
++	.start_ap = wland_ap_start,
++	.stop_ap = wland_ap_stop,
++	.change_beacon = wland_ap_change_beacon,
++	.del_station = wland_ap_del_station,
++	.change_station = wland_ap_change_station,
++	.dump_station = wland_ap_dump_station,
+ 	/* .mgmt_tx_cancel_wait: AP/mgmt path, not ported for the STA-only build */
+-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0) */
+ 	/* .sched_scan_start: paired with sched_scan_stop, unused */
+ 	/* .sched_scan_stop: prototype gained reqid; sched scan unused */
+ 	/* .mgmt_frame_register: AP/mgmt path, not ported for the STA-only build */
+-	.change_bss = wland_cfg80211_change_bss,
+-	/* .mgmt_tx: AP/mgmt path, not ported for the STA-only build */
++	.change_bss = wland_ap_change_bss,
++	.mgmt_tx = wland_ap_mgmt_tx,
+ #if 0
+ 	.set_channel = wland_cfg80211_set_channel,
+ 	.remain_on_channel = wland_cfg80211_remain_on_channel,
+@@ -5440,7 +4366,8 @@ int cfg80211_reg_notifier(struct wiphy *wiphy,
+ }
+ #endif
+ 
+-static struct wiphy *wland_setup_wiphy(struct device *phydev)
++static struct wiphy *wland_setup_wiphy(struct wland_private *drvr,
++				       struct device *phydev)
+ {
+ 	s32 err = 0;
+ 	struct wiphy *wiphy = NULL;
+@@ -5480,12 +4407,6 @@ static struct wiphy *wland_setup_wiphy(struct device *phydev)
+ #ifdef WLAND_MONITOR_SUPPORT
+ 		| BIT(NL80211_IFTYPE_MONITOR)
+ #endif /* WLAND_MONITOR_SUPPORT */
+-		/*
+-		 * No BIT(NL80211_IFTYPE_AP), although the ops are there: the
+-		 * firmware in the ROM of the RDA5991G is "Compiled for mode:
+-		 * BSS/IBSS STA". It confirms WID_MAC_ROLE and all other access
+-		 * point settings, but it never sends a beacon.
+-		 */
+ #ifdef WLAND_TBD_SUPPORT
+ 		| BIT(NL80211_IFTYPE_ADHOC)
+ #endif /* WLAND_TBD_SUPPORT */
+@@ -5497,6 +4418,13 @@ static struct wiphy *wland_setup_wiphy(struct device *phydev)
+ #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0) */
+ #endif /* WLAND_P2P_SUPPORT */
+ 		;
++
++	wland_ap_init(drvr);
++	if (wland_ap_possible(drvr)) {
++		wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
++		wiphy->max_ap_assoc_sta = AP_STATIONS;
++		wiphy->features |= NL80211_FEATURE_INACTIVITY_TIMER;
++	}
+ #ifdef WLAND_TBD_SUPPORT
+ 	//Valid interface combinations array, should not list single interface types.
+ 	wiphy->iface_combinations = wland_iface_combos;
+@@ -6658,7 +5586,7 @@ struct wland_cfg80211_info *cfg80211_attach(struct wland_private *drvr,
+ 	WLAND_DBG(CFG80211, TRACE, "Enter,ifp:%p,drvr->iflist[0]:%p.\n", ifp,
+ 		drvr->iflist[0]);
+ 
+-	wiphy = wland_setup_wiphy(busdev);
++	wiphy = wland_setup_wiphy(drvr, busdev);
+ 	if (IS_ERR(wiphy)) {
+ 		WLAND_ERR("setup wiphy failed!\n");
+ 		return NULL;
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cmds.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cmds.c
+index 7393016..6a12322 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cmds.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cmds.c
+@@ -605,175 +605,6 @@ s32 wland_set_scan_timeout(struct wland_if * ifp)
+ 	return ret;
+ }
+ 
+-s32 wland_start_ap_set(struct wland_if * ifp,
+-	struct wland_cfg80211_profile * profile, bool is_p2p)
+-{
+-	struct wland_private *drvr = ifp->drvr;
+-	struct wland_proto *prot = drvr->prot;
+-	u8 *buf = prot->buf;
+-	s32 ret = 0;
+-	u16 wid_msg_len = FMW_HEADER_LEN;
+-	enum wid_type type;
+-	enum wland_firmw_wid wid;
+-	u8 size;
+-	u32 u32Value;
+-
+-	WLAND_DBG(DCMD, DEBUG, "Enter\n");
+-	mutex_lock(&drvr->proto_block);
+-
+-	memset(prot->buf, '\0', sizeof(prot->buf));
+-
+-	/*
+-	 * wid body
+-	 */
+-	wid = WID_802_11I_MODE;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, 1);
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;		/* size */
+-#if 0
+-	if (profile->sec.security == 0x9
+-		&& (drvr->bus_if->chip == WLAND_VER_91_E
+-			|| drvr->bus_if->chip == WLAND_VER_91_F)) {
+-		//huanglei add for wps
+-		buf[3] = 0x49;
+-	} else {
+-		//for wep104 need set imode 0x07 firmware problem
+-		buf[3] = (profile->sec.security ==
+-			0x05) ? 0x07 : profile->sec.security;
+-	}
+-#else
+-	buf[3] = profile->sec.security;
+-	WLAND_DBG(DCMD, TRACE, "profile->sec.security=0x%x\n",
+-		profile->sec.security);
+-#endif
+-	/*
+-	 * offset
+-	 */
+-	buf += (size + 3);
+-	wid_msg_len += (size + 3);
+-
+-	/*
+-	 * wid body
+-	 */
+-	wid = WID_AUTH_TYPE;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, 1);
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;		/* size */
+-	buf[3] = profile->sec.firmware_autype;
+-	WLAND_DBG(DCMD, TRACE, "profile->sec.firmware_autype=%d\n",
+-		profile->sec.firmware_autype);
+-	/*
+-	 * offset
+-	 */
+-	buf += (size + 3);
+-	wid_msg_len += (size + 3);
+-
+-	/*
+-	 * wid body
+-	 */
+-	wid = WID_11I_PTKSA_REPLAY_COUNTER;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, 1);
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;		/* size */
+-	buf[3] = profile->rsn_cap;
+-	WLAND_DBG(DCMD, DEBUG, "profile->rsn_cap=0x%02x\n", profile->rsn_cap);
+-	/*
+-	 * offset
+-	 */
+-	buf += (size + 3);
+-	wid_msg_len += (size + 3);
+-
+-	/*
+-	 * wid body
+-	 */
+-	wid = WID_BEACON_INTERVAL;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, 1);
+-	WLAND_DBG(DCMD, TRACE, "WID_BEACON_INTERVAL size:%d, value:0x%x\n",
+-		size, profile->beacon);
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;
+-	buf[3] = (u8) (profile->beacon & 0x00FF);
+-	buf[4] = (u8) ((profile->beacon & 0xFF00) >> 8);
+-	/*
+-	 * offset
+-	 */
+-	buf += (size + 3);
+-	wid_msg_len += (size + 3);
+-
+-	/*
+-	 * wid body
+-	 */
+-	wid = WID_DTIM_PERIOD;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, 1);
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;
+-	buf[3] = (u8) (profile->dtim & 0x00FF);
+-	buf[4] = (u8) ((profile->dtim & 0xFF00) >> 8);
+-	/*
+-	 * offset
+-	 */
+-	buf += (size + 3);
+-	wid_msg_len += (size + 3);
+-#if 0
+-	/*
+-	 * bssid
+-	 */
+-	wid = WID_BSSID;
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = 6;
+-	memcpy(buf + 3, profile->bssid, ETH_ALEN);
+-	wid_msg_len += 9;
+-	buf += 9;
+-#endif
+-	/*
+-	 * ssid
+-	 */
+-	wid = WID_SSID;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, profile->ssid.SSID_len);
+-	buf[0] = (u8) (wid & 0x00FF);
+-	buf[1] = (u8) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;
+-	memcpy(buf + 3, profile->ssid.SSID, size);
+-	wid_msg_len += (size + 3);
+-	buf += (size + 3);
+-#if 1
+-	/*
+-	 * Network Event enable
+-	 */
+-	wid = WID_NETWORK_EVENT_EN;
+-	type = wland_get_wid_type(wid);
+-	size = wland_get_wid_size(type, 1);
+-	u32Value = 0x8000F800;
+-	buf[0] = (char) (wid & 0x00FF);
+-	buf[1] = (char) ((wid & 0xFF00) >> 8);
+-	buf[2] = size;
+-	memcpy(buf + 3, &u32Value, size);
+-	wid_msg_len += (size + 3);
+-	buf += (size + 3);
+-#endif
+-	WLAND_DBG(DCMD, DEBUG, "Start SoftAp(SSID:%s, SSIDlen:%d)\n",
+-		profile->ssid.SSID, profile->ssid.SSID_len);
+-
+-	ret = wland_proto_cdc_data(drvr, wid_msg_len);
+-
+-	mutex_unlock(&drvr->proto_block);
+-	WLAND_DBG(DCMD, DEBUG, "Done(ret=%d).\n", ret);
+-
+-	return ret;
+-}
+-
+ s32 wland_start_scan_set(struct wland_if * ifp,
+ 	struct wland_ssid_le * scan_ssid, bool enable)
+ {
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h
+index 4a584a9..d480314 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_dev.h
+@@ -17,6 +17,8 @@
+ #ifndef _WLAND_DEV_H_
+ #define _WLAND_DEV_H_
+ 
++#include "wland_ap.h"
++
+ #include <linux/wireless.h>
+ 
+ #ifndef FCS_LEN
+@@ -757,6 +759,8 @@ struct wland_private {
+ 	struct wland_fws_info *fws;
+ 
+ 	struct dentry *dbgfs_dir;
++
++	struct wland_ap ap;	/* access point */
+ };
+ 
+ /*
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c
+index e69af83..c126b83 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_fweh.c
+@@ -428,6 +428,9 @@ void wland_netif_rx(struct wland_if *ifp, struct sk_buff *skb)
+ 		return;
+ 	}
+ 
++	if (wland_ap_rx(ifp, skb))
++		return;
++
+ 	ifp->stats.rx_bytes += skb->len;
+ 	ifp->stats.rx_packets++;
+ 
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
+index 0b8e523..fd3b8ea 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
+@@ -828,6 +828,11 @@ static int wland_sdio_process_rxframes(struct wland_sdio *bus)
+ 				WLAND_DUMP(RX_NETINFO, skb->data, skb->len,
+ 					"RX Data (WID_MSG_NETINFO), len:%Zu\n",
+ 					skb->len);
++				if (wland_ap_rx_mgmt(bus_if->drvr, buf,
++						     event_packet.datalen)) {
++					wland_pkt_buf_free_skb(skb);
++					break;
++				}
+ 				event_packet.event_code = WLAND_E_ESCAN_RESULT;
+ 				event_packet.status = STATUS_SUCCESS;
+ 				firmweh_push_event(bus_if->drvr, &event_packet, buf);
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_trap.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_trap.c
+index b3c1921..1a31c3a 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_trap.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_trap.c
+@@ -188,6 +188,11 @@ static s32 wland_write_sdio32_polling(struct wland_private *priv,
+ 	return ret;
+ }
+ 
++int wland_chip_write(struct wland_private *drvr, const u32 (*data)[2], u32 num)
++{
++	return wland_write_sdio32_polling(drvr, data, num);
++}
++
+ static s32 wland_write_sdio8_polling(struct wland_private *priv,
+ 	const u8(*data)[2], u32 size)
+ {
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h
+index ab10e33..d0c7772 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_wid.h
+@@ -758,9 +758,6 @@ extern s32 wland_set_scan_timeout(struct wland_if *ifp);
+ extern s32 wland_start_scan_set(struct wland_if *ifp,
+ 	struct wland_ssid_le *scan_ssid, bool enable);
+ 
+-extern s32 wland_start_ap_set(struct wland_if *ifp,
+-	struct wland_cfg80211_profile *profile, bool is_p2p);
+-
+ extern s32 wland_fil_set_mgmt_ie(struct wland_if *ifp, u8 * vndr_ie_buf,
+ 	u16 vndr_ie_len);
+ extern s32 wland_set_txrate(struct wland_if *ifp, u8 mbps);

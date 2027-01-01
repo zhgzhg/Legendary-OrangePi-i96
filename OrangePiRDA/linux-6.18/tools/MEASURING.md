@@ -65,23 +65,50 @@ During a download the pings wait in the router's queue. With music and a downloa
 
 ### The access point
 
-The chip has no access point mode. This is how that was found:
+The firmware in the chip's ROM has no access point mode. Its text says `Compiled for mode: BSS/IBSS STA`, it handles no association request, and the role that the manufacturer's driver sets (`WID_MAC_ROLE`) changes only one bit of a hardware register. So the driver brings its own code, `wland_ap_fw.S`.
 
-1. NetworkManager started a hotspot without an error, and `iw` showed the type `AP`. A PC next to the board found many other networks, but never this one.
-2. The chip was started with the role (`WID_MAC_ROLE`) that the manufacturer's driver uses for an access point, with and without the firmware patches, a fixed channel and power saving. It confirmed each setting and still sent nothing.
-3. The chip's ROM and RAM were copied through two of its settings: write an address to WID `0x201E`, then read 4 bytes from WID `0x201F`. The ROM contains the text `Compiled for mode: BSS/IBSS STA`. Its code handles no association request and builds no association response, and the role changes only one bit of a hardware register.
+**How new code gets into the chip.** Two settings read and write its memory: an address goes to WID `0x201E`, then 4 bytes are read from or written to WID `0x201F`. Nothing is signed. A unit at `0x20040000` replaces single words of the ROM, here by jumps into the new code. It has 32 places, the manufacturer's corrections use 15. RAM from `0x110340` to `0x114000` is free.
 
-As a check of the method, the same PC did find an ad hoc network that the chip sent during these tests. The chip stopped answering soon after, so the driver does not offer that mode either.
+**What the code does.** It builds on the ad hoc mode, which already sends beacons, answers searches and keeps a list of other devices:
 
-**Could the chip learn it?** Perhaps. The following comes from reading the ROM and the manufacturer's driver, and nobody has tried it:
+- It answers authentication and association, and changes the addresses and marks in the frames from "ad hoc" to "access point".
+- It gives the chip's encryption unit one key per device and one for everybody. The WPA2 handshake itself runs on the board, in `wpa_supplicant`.
+- It keeps up to 20 packets for devices that sleep, 12 for one of them, and announces them in the beacon.
+- It repairs a fault in the ROM's list of timers, which froze the chip soon after any ad hoc network started.
 
-- The chip accepts new code. The two WIDs above also write memory, and the manufacturer's driver loads its corrections that way, without a signature. A unit at `0x20040000` replaces single words of the ROM. 15 of its 16 places are taken. About 21 KB of RAM look free.
-- The ad hoc mode already sends beacons, answers searches and keeps a list of other devices. The instruction at `0x1EB48` decides whether these frames say "ad hoc" or "access point".
-- Missing are the answers to a device that wants to join, the address format of an access point, WPA2 keys for several devices, and a store for the data of sleeping phones. Without the last two it would be an open and unreliable network.
-- Nobody knows why the chip stopped answering. All errors of its processor end in an endless loop at `0x78`, so a crash of the firmware would look like that.
-- Whether the radio hardware accepts and confirms the frames of such devices in ad hoc mode can only be found out by trying.
+**Lost packets.** The ROM throws a packet from Linux away when fewer than 8 of its 32 buffers are free. It counts them at `0x10AC48`. The new code keeps such a packet and tries again. As a client the chip lost none in a comparison at full load (14 Mbit/s), so there the ROM stays as it is.
 
-Ad hoc mode alone is less work, but of little use: Android's `wpa_supplicant` ignores such networks.
+**The receiver.** Two of its registers decide what it hears, `23h` (gain) and `25h` (from which level on a signal counts as a packet). WID `0x1B` takes the number of the register and WID `0x1C` the value. Careful: reading WID `0x1C` returns a copy in RAM, not what the register really holds.
+
+With `25h` = 0, the manufacturer's start value, the access point missed most of the short confirmations that a laptop sent at 6 to 54 Mbit/s, although every packet had arrived: of 150 pings at 54 Mbit/s all were answered, but the chip believed that 89 had failed. It then sends everything again and falls back to slow rates. Full load for some seconds, median of three, and broken frames without any load:
+
+| `25h` | Laptop | Phone | Broken frames per second |
+|---|---|---|---|
+| 00h (manufacturer) | 3.8 Mbit/s | 7.4 Mbit/s | 1582 |
+| **07h (the chip's default)** | 11.7 Mbit/s | 7.9 Mbit/s | 362 |
+| 0Ch | 11 to 13 Mbit/s | 4.8 Mbit/s | 19 |
+| 10h | 11 to 13 Mbit/s | 2.5 Mbit/s | 21 |
+| 1Fh | hears nothing | hears nothing | 0 |
+
+As a client, a correction by the manufacturer changes both registers with the signal strength of the router, for example to `23h` = 03h and `25h` = 0Ah at -41 dBm. It keeps the pair at `0x110170`. After the connection the low gain stayed, and an access point that was started then heard nothing at all. So the driver sets both registers when an access point starts (16h and 07h) and returns to the manufacturer's start values when it stops. Client, access point, client and so on: before, the access point was deaf in 3 of 3 cases, now it hears in 3 of 3.
+
+**How to see whether it hears.** The chip counts at `0x10A08C`, 13 numbers of 32 bits: sent, sent to everybody, failed, repeated, repeated several times, received twice, CTS received, CTS missing, confirmation missing, received, received for everybody, broken, and sent packets of Linux. On a busy channel the number of broken frames grows by some hundred per second. If it stands still, the receiver is deaf. The number of beacons at `0x101BB4` grows by 10 per second.
+
+**Two faults of the driver** that also hit the client, and are corrected:
+
+- A program that was killed while it waited for the chip stopped all commands until the next restart (`command was not sent in time`). In a test, a program that read the chip's memory without a pause was killed 50 times. Before, 38 commands were lost, now none.
+- The chip learned its MAC address only when it started. NetworkManager changes the address while it searches. If the chip started in such a moment, WPA2 failed from then on.
+
+**Distance.** With a phone that was carried away from the board, at full load:
+
+| Signal | 25h = 07h | 25h = 00h |
+|---|---|---|
+| -36 to -40 dBm | 9.9 Mbit/s | 10.4 Mbit/s |
+| -46 to -50 dBm | 10.2 Mbit/s | 10.3 Mbit/s |
+| -51 to -55 dBm | 10.2 Mbit/s | 9.2 Mbit/s |
+| -56 to -60 dBm (3 readings) | 8.5 Mbit/s | 9.8 Mbit/s |
+
+A slow SD card can make NetworkManager look broken: it waits until its files are written, and that took up to 24 seconds while the system log kept the card busy. For tests, keep the log in RAM (`Storage=volatile` in `journald.conf`).
 
 ### USB WiFi adapters
 

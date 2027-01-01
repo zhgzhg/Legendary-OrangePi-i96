@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 18:38:50 +0200
+Subject: [PATCH] net: rdaw80211: do not lose commands for the chip
+
+Three faults could leave the driver without an answer from the chip, each
+time for 5 seconds or for good:
+
+- A counter decided whether the sending thread runs. A program that was
+  killed while it waited for the chip counted it down a second time, and
+  from then on no command left: "command was not sent in time" every 5
+  seconds until the next restart. The work queue alone is enough, so the
+  counters are gone, the wait cannot be interrupted, and a command that is
+  being sent is no longer withdrawn.
+
+- A command waited until all queued data was sent, up to 1792 packets, and
+  new packets could get in front of it. It now waits only for the data that
+  was there before it, and at most about 32 packets wait in the driver.
+
+- When the chip had no memory for another packet, the driver gave up after
+  11 ms, cleared the "ready" bit that perhaps had just been set, and lost
+  the packet. It now waits up to one second, without keeping the CPU busy.
+---
+ .../wireless/rdaw80211/rdawlan/wland_bus.h    |  10 +-
+ .../wireless/rdaw80211/rdawlan/wland_defs.h   |   2 +-
+ .../wireless/rdaw80211/rdawlan/wland_sdio.c   | 149 ++++++++----------
+ .../wireless/rdaw80211/rdawlan/wland_sdmmc.c  |  35 ++--
+ .../wireless/rdaw80211/rdawlan/wland_sdmmc.h  |  10 +-
+ 5 files changed, 89 insertions(+), 117 deletions(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.h
+index fc16602..1443b40 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.h
+@@ -24,16 +24,10 @@
+ 	} while (0)
+ 
+ #define WAKE_TX_WORK(bus) \
+-	do { \
+-	    atomic_inc(&(bus)->tx_dpc_tskcnt); \
+-		queue_work((bus)->wland_txwq, &(bus)->TxWork); \
+-	} while (0)
++	queue_work((bus)->wland_txwq, &(bus)->TxWork)
+ 
+ #define WAKE_RX_WORK(bus) \
+-	do { \
+-	    atomic_inc(&(bus)->rx_dpc_tskcnt); \
+-		queue_work((bus)->wland_rxwq, &(bus)->RxWork); \
+-	} while (0)
++	queue_work((bus)->wland_rxwq, &(bus)->RxWork)
+ 
+ /* The level of bus communication with the chip */
+ enum wland_bus_state {
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_defs.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_defs.h
+index d912619..36d945f 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_defs.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_defs.h
+@@ -222,7 +222,7 @@ enum WLAND_CHIP_VERSION {
+ 
+ #define CARD_ENTER_SLEEP_TIMER                  (200)
+ #define FLOW_CTRL_INT_SLEEP_RETRY_COUNT_91      (25)
+-#define FLOW_CTRL_RXCMPL_RETRY_COUNT_91         (30)
++#define FLOW_CTRL_RXCMPL_TIMEOUT_91             HZ
+ #define FLOW_CTRL_RXCMPL_RETRY_COUNT_90         (2000)
+ 
+ #define DEFAULT_MAX_SCAN_AGE                    (15*HZ)
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
+index 2b69571..0b8e523 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdio.c
+@@ -403,12 +403,10 @@ static uint wland_sdio_sendfromq(struct wland_sdio *bus)
+ 		WLAND_ERR("pkt == NULL and go out.\n");
+ 		goto done;
+ 	}
+-	atomic_dec(&bus->tx_dpc_tskcnt);
+ 
+ 	wland_sdio_txpkt(bus, pkt);
+-	WLAND_DBG(BUS, TRACE,
+-		"After wland_sdio_txpkt(), pktq len=%d, bus->tx_dpc_tskcnt=%d\n",
+-		bus->txq.len, atomic_read(&bus->tx_dpc_tskcnt));
++	WLAND_DBG(BUS, TRACE, "After wland_sdio_txpkt(), pktq len=%d\n",
++		bus->txq.len);
+ 
+ 	/*
+ 	 * Deflow-control stack if needed
+@@ -751,7 +749,6 @@ static int wland_sdio_process_rxframes(struct wland_sdio *bus)
+ 		dhd_os_sdlock_rxq(bus, &flags);
+ 		skb = wland_pktq_mdeq(&bus->rxq);
+ 		dhd_os_sdunlock_rxq(bus, &flags);
+-		atomic_dec(&bus->rx_dpc_tskcnt);
+ 		if (skb == NULL) {
+ 			break;
+ 		}
+@@ -872,10 +869,6 @@ static int wland_sdio_process_rxframes(struct wland_sdio *bus)
+ 			PKTPULL(bus_if->osh, skb, WID_HEADER_LEN);
+ 			wland_rx_frames(bus->sdiodev->dev, skb);
+ 		}
+-
+-		WLAND_DBG(BUS, TRACE,
+-			"Process rxframes, bus->rx_dpc_tskcnt=%d\n",
+-			atomic_read(&bus->rx_dpc_tskcnt));
+ 	}
+ 	return ret;
+ }
+@@ -884,7 +877,6 @@ static int wland_sdio_txctl_frames(struct wland_sdio *bus)
+ {
+ 	int err = 0;
+ 	u16 payloadLen, nbytes;
+-	u8 *payload = bus->ctrl_frame_buf;
+ 	struct sk_buff *pkt = NULL;
+ 
+ 	WLAND_DBG(DEFAULT, TRACE, "Enter\n");
+@@ -896,12 +888,19 @@ static int wland_sdio_txctl_frames(struct wland_sdio *bus)
+ 	pkt = wland_pkt_buf_get_suitable_skb(bus, NULL, &nbytes);
+ 	if (!pkt) {
+ 		WLAND_ERR("get pkt failed,len: %d\n", nbytes);
+-		return -ENOMEM;
+-	} else {
+-		dhd_os_sdlock(bus);
+-		memcpy(pkt->data, payload, payloadLen);
++		err = -ENOMEM;
++		goto done;
++	}
++
++	dhd_os_sdlock(bus);
++	if (!bus->ctrl_frame_stat) {	/* withdrawn */
+ 		dhd_os_sdunlock(bus);
++		wland_pkt_buf_free_skb(pkt);
++		return 0;
+ 	}
++	bus->ctrl_frame_taken = true;
++	memcpy(pkt->data, bus->ctrl_frame_buf, payloadLen);
++	dhd_os_sdunlock(bus);
+ 
+ 	WLAND_DBG(DEFAULT, TRACE, "payloadLen:%d, nbytes:%d, pkt->data=%p\n",
+ 		payloadLen, nbytes, pkt->data);
+@@ -910,12 +909,10 @@ static int wland_sdio_txctl_frames(struct wland_sdio *bus)
+ 	err = wland_sdio_send_pkt(bus, pkt, nbytes);
+ 	wland_pkt_buf_free_skb(pkt);
+ 
++done:
+ 	dhd_os_sdlock(bus);
++	bus->ctrl_frame_send_success = !err;
+ 	bus->ctrl_frame_stat = false;
+-	if (!err)
+-		bus->ctrl_frame_send_success= true;
+-	else
+-		bus->ctrl_frame_send_success= false;
+ 	dhd_os_sdunlock(bus);
+ 
+ 	WLAND_DBG(BUS, TRACE, "Done(err:%d)\n", err);
+@@ -934,15 +931,18 @@ static void wland_sdio_tx_dpc(struct wland_sdio *bus)
+ 		goto done;
+ 	}
+ 
+-	while (wland_pktq_mlen(&bus->txq, ~bus->flowcontrol)) {
+-		/* Send queued frames (limit 1 if rx may still be pending) */
+-		WLAND_DBG(BUS, TRACE, "TXQ_len = %d, tx_dpc_tskcnt=%d\n",
+-			wland_pktq_mlen(&bus->txq, ~bus->flowcontrol),
+-			atomic_read(&bus->tx_dpc_tskcnt));
+-		WLAND_DBG(BUS, TRACE, "******SendData.\n");
++	while (true) {
++		bool data = wland_pktq_mlen(&bus->txq, ~bus->flowcontrol);
++		/* A command waits only for the data that was there before it */
++		bool ctrl = READ_ONCE(bus->ctrl_frame_stat) &&
++			(!data || bus->ctrl_frame_ahead <= 0);
++
++		if (!data && !ctrl)
++			break;
++
+ 		if (down_interruptible(&bus->txclk_sem)) {
+-		    WLAND_ERR("Can not request bus->txclk_sem.1 \n");
+-		    goto done;
++			WLAND_ERR("Can not request bus->txclk_sem.1 \n");
++			goto done;
+ 		}
+ 		wland_sdio_clkctl(bus, CLK_AVAIL);
+ 		if (bus->clkstate != CLK_AVAIL) {
+@@ -950,35 +950,23 @@ static void wland_sdio_tx_dpc(struct wland_sdio *bus)
+ 			up(&bus->txclk_sem);
+ 			goto done;
+ 		}
+-		wland_sdio_sendfromq(bus);
++		if (ctrl)
++			err = wland_sdio_txctl_frames(bus);
++		else
++			wland_sdio_sendfromq(bus);
+ 		up(&bus->txclk_sem);
+-		}
+ 
+-		if (bus->ctrl_frame_stat) {
+-			if (down_interruptible(&bus->txclk_sem)) {
+-			WLAND_ERR("Can not request bus->txclk_sem.2 \n");
+-			goto done;
+-		}
+-		wland_sdio_clkctl(bus, CLK_AVAIL);
+-		if (bus->clkstate != CLK_AVAIL) {
+-			WLAND_ERR("Can not request clock and go out.\n");
+-			up(&bus->txclk_sem);
+-			goto done;
++		if (!ctrl) {
++			bus->ctrl_frame_ahead--;
++			continue;
+ 		}
+-		err = wland_sdio_txctl_frames(bus);
+-		up(&bus->txclk_sem);
+ 		if (err < 0)
+ 			bus->sdcnt.tx_sderrs++;
+ 		dhd_os_wait_event_wakeup(bus);
+-		atomic_dec(&bus->tx_dpc_tskcnt);
+-		WLAND_DBG(BUS, TRACE,
+-			"Processing TXCTL. bus->tx_dpc_tskcnt=%d\n",
+-			atomic_read(&bus->tx_dpc_tskcnt));
+ 	}
+ 
+ done:
+-	WLAND_DBG(BUS, TRACE, "Done(bus->tx_dpc_tskcnt:%d)\n",
+-		atomic_read(&bus->tx_dpc_tskcnt));
++	WLAND_DBG(BUS, TRACE, "Done\n");
+ 	//dhd_os_sdunlock(bus);
+ }
+ 
+@@ -1054,19 +1042,16 @@ static int wland_sdio_bus_txdata(struct device *dev, struct sk_buff *pkt)
+ 		return -1;
+ 	}
+ 
+-	dhd_os_sdunlock_txq(bus, &flags);
+-	WAKE_TX_WORK(bus);
+-
+ 	if (bus->txq.len >= TXHI) {
+ 		bus->txoff = true;
+ 		wland_txflowcontrol(bus->sdiodev->dev, true);
+ 	}
+ 
++	dhd_os_sdunlock_txq(bus, &flags);
++	WAKE_TX_WORK(bus);
++
+ 	WLAND_DBG(SDIO, TRACE, "TXDATA Wake up DPC work, pktq len:%d\n",
+ 		bus->txq.len);
+-	WLAND_DBG(SDIO, TRACE,
+-		"TX Data Wake up TX DPC work,  bus->tx_dpc_tskcnt:%d,  pktq len:%d\n",
+-		atomic_read(&bus->tx_dpc_tskcnt), bus->txq.len);
+ 
+ 	return ret;
+ }
+@@ -1080,28 +1065,43 @@ static int wland_sdio_bus_txctl(struct device *dev, u8 * msg, uint msglen)
+ 
+ 	WLAND_DBG(SDIO, TRACE, "Enter\n");
+ 
++	if (bus_if->state != WLAND_BUS_DATA) {
++		WLAND_ERR("bus has stop\n");
++		return -1;
++	}
++
+ 	/*
+ 	 * Need to lock here to protect txseq and SDIO tx calls
+ 	 */
+ 	dhd_os_sdlock(bus);
+ 
+-	bus->ctrl_frame_stat = true;
+-	bus->ctrl_frame_send_success = false;
+ 	/*
+-	 * Send from dpc
++	 * Send from dpc, which may look at ctrl_frame_stat at any time
+ 	 */
++	bus->ctrl_frame_send_success = false;
++	bus->ctrl_frame_taken = false;
+ 	bus->ctrl_frame_buf = msg;
+ 	bus->ctrl_frame_len = msglen;
++	bus->ctrl_frame_ahead = bus->txq.len;
++	smp_store_release(&bus->ctrl_frame_stat, true);
+ 	dhd_os_sdunlock(bus);
+-	if (bus_if->state != WLAND_BUS_DATA) {
+-		WLAND_ERR("bus has stop\n");
+-		return -1;
+-	}
+ 	WAKE_TX_WORK(bus);
+ 
+-	WLAND_DBG(BUS, TRACE,
+-		"TXCTL Wake up TX DPC work,  bus->tx_dpc_tskcnt:%d\n",
+-		atomic_read(&bus->tx_dpc_tskcnt));
++	if (bus->ctrl_frame_stat)
++		dhd_os_wait_for_event(bus, &bus->ctrl_frame_stat);
++
++	/* Too late: the buffer belongs to the next command */
++	dhd_os_sdlock(bus);
++	if (bus->ctrl_frame_stat && !bus->ctrl_frame_taken) {
++		bus->ctrl_frame_stat = false;
++		dhd_os_sdunlock(bus);
++		WLAND_ERR("command was not sent in time\n");
++		bus->sdcnt.tx_ctlerrs++;
++		return -EIO;
++	}
++	dhd_os_sdunlock(bus);
++
++	/* It is being sent in this moment, that takes a second at most */
+ 	if (bus->ctrl_frame_stat)
+ 		dhd_os_wait_for_event(bus, &bus->ctrl_frame_stat);
+ 
+@@ -1197,20 +1197,14 @@ static void wland_sdio_TxWorker(struct work_struct *work)
+ 
+ 	WLAND_DBG(BUS, TRACE, "Enter\n");
+ 
+-	if (atomic_read(&bus->tx_dpc_tskcnt) > 0) {
+-		wland_sdio_tx_dpc(bus);
+-
+-	}
++	wland_sdio_tx_dpc(bus);
+ }
+ 
+ static void wland_sdio_RxWorker(struct work_struct *work)
+ {
+ 	struct wland_sdio *bus = container_of(work, struct wland_sdio, RxWork);
+ 
+-	if (atomic_read(&bus->rx_dpc_tskcnt) > 0) {
+-		wland_sdio_rx_dpc(bus);
+-
+-	}
++	wland_sdio_rx_dpc(bus);
+ }
+ 
+ 
+@@ -1287,8 +1281,7 @@ static int wland_sdio_watchdog_thread(void *data)
+ 							dhd_os_sdunlock_rxq(bus, &flags);
+ 							WAKE_RX_WORK(bus);
+ 							WLAND_DBG(BUS, TRACE,
+-								"Watch dog wake up RX Work, bus->rx_dpc_tskcnt=%d\n",
+-								atomic_read(&bus->rx_dpc_tskcnt));
++								"Watch dog wake up RX Work\n");
+ 						}
+ 
+ 					} else
+@@ -1443,14 +1436,12 @@ static void wland_sdioh_irqhandler(struct sdio_func *func)
+ 		}
+ 		dhd_os_sdunlock_rxq(bus, &flags);
+ 		WLAND_DBG(BUS, TRACE,
+-				"IRQ Wake up RX Work, bus->rx_dpc_tskcnt=%d\n",
+-				atomic_read(&bus->rx_dpc_tskcnt));
++				"IRQ Wake up RX Work\n");
+ 		WLAND_DBG(BUS, TRACE,"rxq_len=%d\n", wland_pktq_mlen(&bus->rxq, ~bus->flowcontrol));
+ 		WAKE_RX_WORK(bus);
+ 	}
+ 	WLAND_DBG(SDIO, TRACE,
+-		"IRQ schedule work,  bus->rx_dpc_tskcnt:%d, Done\n",
+-		atomic_read(&bus->rx_dpc_tskcnt));
++		"IRQ schedule work, Done\n");
+ }
+ 
+ /*
+@@ -1865,12 +1856,6 @@ void *wland_sdio_probe(struct osl_info *osh, struct wland_sdio_dev *sdiodev)
+ 
+ 	bus->threads_only = true;
+ 
+-	/*
+-	 * Initialize DPC thread
+-	 */
+-	atomic_set(&bus->tx_dpc_tskcnt, 0);
+-	atomic_set(&bus->rx_dpc_tskcnt, 0);
+-
+ 	/*
+ 	 * Attach to the common layer, reserve hdr space
+ 	 */
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c
+index 8f2071e..8e57b76 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.c
+@@ -354,7 +354,8 @@ static int wland_sdio_flow_ctrl_91e(struct wland_sdio_dev *sdiodev)
+ {
+ 	int ret = 0;
+ 	u8 status = 0;
+-	s32 int_sleep_count = 0, check_num = FLOW_CTRL_RXCMPL_RETRY_COUNT_91;
++	s32 int_sleep_count = 0;
++	unsigned long end = jiffies + FLOW_CTRL_RXCMPL_TIMEOUT_91;
+ 
+ 	WLAND_DBG(SDIO, TRACE, "Enter\n");
+ 	if (sdiodev->bus_if->chip != WLAND_VER_91_E
+@@ -379,28 +380,20 @@ static int wland_sdio_flow_ctrl_91e(struct wland_sdio_dev *sdiodev)
+ 
+ 		if (!ret) {
+ 			if ((status & I_RXCMPL) == 0) {
+-				if (int_sleep_count >= check_num) {
+-					status = I_RXCMPL;
+-					sdio_claim_host(sdiodev->func);
+-					ret = sdioh_request_byte(sdiodev,
+-						SDIOH_WRITE,
+-						URSDIO_FUNC1_INT_PENDING,
+-						&status);
+-					sdio_release_host(sdiodev->func);
+-					WLAND_ERR
+-						("flows ctrl RXCMPL failed, count:%d over, return back \n",
+-						check_num);
++				/*
++				 * The chip is ready when it has memory for
++				 * the next packet. The bit must not be
++				 * cleared here: it may be set by now.
++				 */
++				if (time_after(jiffies, end)) {
++					WLAND_ERR("the chip takes no packets\n");
+ 					ret = -1;
+ 					break;
+-				} else {
+-					int_sleep_count++;
+ 				}
+-				if (int_sleep_count < 20) {
++				if (++int_sleep_count < 20)
+ 					udelay(2);
+-				} else {
+-					WLAND_DBG(SDIO, DEBUG,"msleep(1)\n");
+-					mdelay(1);
+-				}
++				else
++					usleep_range(100, 200);
+ 			} else {
+ 				status = I_RXCMPL;
+ 				sdio_claim_host(sdiodev->func);
+@@ -895,8 +888,8 @@ void dhd_os_ioctl_resp_wake(struct wland_sdio *bus)
+ void dhd_os_wait_for_event(struct wland_sdio *bus, bool * lockvar)
+ {
+ 	int timeout = msecs_to_jiffies(IOCTL_RESP_TIMEOUT);
+-	wait_event_interruptible_timeout(bus->ctrl_wait, !(*lockvar),
+-		timeout);
++	/* Not interruptible: the sending thread uses the caller's buffer */
++	wait_event_timeout(bus->ctrl_wait, !(*lockvar), timeout);
+ }
+ 
+ void dhd_os_wait_event_wakeup(struct wland_sdio *bus)
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.h b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.h
+index c38c85d..77e3022 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.h
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_sdmmc.h
+@@ -71,8 +71,8 @@
+ #define WLAND_WD_POLL_MS	            20
+ 
+ #define TXQLEN		                    2048	/* bulk tx queue length */
+-#define TXHI		                    (TXQLEN - 256)	/* turn on flow control above TXHI */
+-#define TXLOW		                    (TXHI - 256)	/* turn off flow control below TXLOW */
++#define TXHI		                    32	/* turn on flow control above TXHI */
++#define TXLOW		                    16	/* turn off flow control below TXLOW */
+ #define PRIOMASK	                    7
+ #define TXRETRIES	                    1	/* # of retries for tx frames */
+ #define WLAND_RXBOUND	                50	/* Default for max rx frames in one scheduling */
+@@ -129,7 +129,9 @@ struct wland_sdio {
+ 
+ 	u8 *ctrl_frame_buf;
+ 	uint ctrl_frame_len;
+-	bool ctrl_frame_stat;
++	bool ctrl_frame_stat;	/* a command waits or is being sent */
++	bool ctrl_frame_taken;	/* it is being sent */
++	int ctrl_frame_ahead;	/* data frames that go out first */
+ 	bool ctrl_frame_send_success;
+ 
+ 	spinlock_t txqlock;
+@@ -155,8 +157,6 @@ struct wland_sdio {
+ 	/*
+ 	 * common part for workqueue and thread
+ 	 */
+-	atomic_t tx_dpc_tskcnt;	/* flag if need to schdule */
+-	atomic_t rx_dpc_tskcnt;
+ 	atomic_t ipend;		/* Device interrupt is pending */
+ 
+ 	struct work_struct work_hang;

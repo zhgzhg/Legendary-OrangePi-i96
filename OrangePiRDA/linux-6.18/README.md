@@ -5,10 +5,10 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | Works | Does not work yet |
 |---|---|
 | SD card, including TRIM | NAND |
-| USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip's firmware has no such mode](#no-wifi-access-point)) |
-| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | The GPU ([what is known about it](#gpu)) |
+| USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The GPU ([what is known about it](#gpu)) |
+| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
-| WiFi as a client | |
+| WiFi as a client, or as an [access point](#wifi-access-point) for other devices | |
 | [WireGuard](#wireguard) | |
 | [Bluetooth](#bluetooth): speakers, headsets with their microphone, files from a phone | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
@@ -25,6 +25,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 - A PCM5102A DAC for [sound over I2S](#sound-over-i2s)
 - SPI with a real device: it was tested with a wire from MOSI to MISO
 - The voice of a Bluetooth headset while WiFi is busy, and music from a phone to the board
+- The built-in WiFi as an [access point](#wifi-access-point) without a password (only an earlier version of the driver was tested that way), for more than three devices at once, for a long time, or together with Bluetooth
 - [The board as a USB device](#the-board-as-a-usb-device) of a Linux PC: only Windows 11 was tested
 - The kernel parameter `rda.mode=host` with a USB hub that feeds back 5 V
 - [USB WiFi adapters](#usb-wifi-adapters) other than the four in the table
@@ -37,7 +38,7 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, the camera connector, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the temperature and voltage sensors, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, the camera connector, Bluetooth, the WiFi access point, general purpose outputs, LEDs, CPU frequency scaling, the temperature and voltage sensors, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot, see [Bootloader](#bootloader)
@@ -92,11 +93,29 @@ WiFi and Bluetooth share one radio and take turns. WiFi keeps its full speed whi
 
 The driver's register values are RDA's, as published in [well0nez/RDA5991g_patchram](https://github.com/well0nez/RDA5991g_patchram), except for the division of the radio time and the two settings for the voice of headsets.
 
-### No WiFi access point
+### WiFi access point
 
-The board's own WiFi cannot be an access point (hotspot). The firmware in the ROM of its RDA5991G chip calls itself `Compiled for mode: BSS/IBSS STA`: it can join a network, but it has no code that lets another device join. The chip confirms all settings for an access point and then sends nothing. Changing that would take new code for the chip itself, see [what is known about it](tools/MEASURING.md#the-access-point).
+The board's own WiFi can be an access point (hotspot), so that phones and laptops connect to the board without a router:
 
-The WiFi driver therefore offers only the client mode, and `nmcli dev wifi hotspot` answers `Device 'wlan0' supports neither AP nor Ad-Hoc mode`. For a hotspot you need a [USB WiFi adapter](#usb-wifi-adapters).
+    sudo nmcli dev wifi hotspot ifname wlan0 con-name hotspot ssid NAME password PASSWORD
+    sudo nmcli con down hotspot                             # stop it
+    sudo nmcli con up hotspot                               # start it again
+
+Devices get an address from the board, and use its other network connection if there is one. The board itself is `10.42.0.1`. The built-in WiFi is either an access point or a client, not both at once.
+
+The chip's firmware has no access point mode. The WiFi driver therefore loads its own code into the chip when an access point starts, and removes it when it stops. What to expect:
+
+- 2.4 GHz, 802.11b/g (up to 54 Mbit/s on the air), up to 7 devices. Three at once were tested.
+- WPA2 with AES, or an open network. No WPA3, WPA or TKIP, and no hidden name.
+- To a phone next to the board 7.9 Mbit/s (1 MB/s), to a laptop 11.7 Mbit/s (1.5 MB/s). Further away, at -56 to -60 dBm, a phone still got 8.5 Mbit/s. Weaker signals were not tested.
+- The first start after a restart of the board takes about 20 seconds, because NetworkManager loads the kernel's firewall modules.
+- A phone whose screen is off answers with a delay of up to a second and misses some of the packets that come without being asked for. In a test with single pings it answered 28 of 40.
+
+The chip cannot protect management frames (PMF, 802.11w). The image switches that off in `/etc/NetworkManager/conf.d/50-i96-wifi.conf`, otherwise the hotspot does not start (`802.1X supplicant took too long to authenticate`). If you set up a connection with `nmcli con add`, also limit it to what the chip can do:
+
+    sudo nmcli con mod NAME wifi-sec.proto rsn wifi-sec.pairwise ccmp wifi-sec.group ccmp
+
+How it works and how it was measured is in [`tools/MEASURING.md`](tools/MEASURING.md#the-access-point).
 
 ### USB WiFi adapters
 
