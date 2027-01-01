@@ -6,7 +6,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 |---|---|
 | SD card, including TRIM | NAND |
 | USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip's firmware has no such mode](#no-wifi-access-point)) |
-| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
+| [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | The GPU ([what is known about it](#gpu)) |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
 | WiFi as a client | |
 | [WireGuard](#wireguard) | |
@@ -447,6 +447,39 @@ If pictures are missing or damaged, `v4l2-ctl --log-status; dmesg | tail` shows 
 - The 2.8 V for the camera come on together with the 2.8 V of the 40-pin header.
 - The sensor is on `/dev/i2c-0`, together with the WiFi chip. An OV2640 has the address 0x30, a GC2035 0x3c.
 - The drivers `rda-camera` and `gc2035` replace those of the manufacturer for Linux 3.10, [`rda_camera_8810.c`](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/tree/master/drivers/media/platform/rda) and its table for the sensor. These use an interface (`soc_camera`) that Linux no longer has, and handed out damaged pictures as good ones.
+
+### GPU
+
+The processor contains a GPU, which this system does not use. Linux could probably drive it with little work, but the board would gain little from it: it has no video output, and the GPU only offers OpenGL ES 2.0. The most useful case would be a small SPI display on the 40-pin header.
+
+The GPU gives no temperature. The public register lists of this GPU family contain no sensor, and the temperature that [`sensors` shows](#temperature-and-voltages) comes from another part of the same chip.
+
+#### For developers
+
+**Nothing of this was tried on the board.** It comes from the sources of the manufacturer's 3.10 kernel, its U-Boot, Linux 6.18 and Mesa.
+
+| Property | Value | Source |
+|---|---|---|
+| Type | Vivante, called GC860 in documents. The revision is unknown. | `board-rda8810.c` only says `vivante` |
+| Registers | `0x20080000`, 256 KB | `iomap-rda8810.h` |
+| Interrupt | 25 | `irqs-rda8810.h` |
+| Clock | 200 MHz: the bus PLL (800 MHz) divided by the register `0xE4` of the clock controller, which U-Boot sets to `0x1A` | `tgt_ap_clock_config.h` |
+| Clock gates | APO bit 11 and MEM bit 2 | `ap_clk.c`, `apsys_enable_gpu_clk()` |
+| Resets | MEM bit 1 and AXI bit 4. The manufacturer's kernel only writes 1 to the GPU register `0x1028` at the start. | `reg_sysctrl_8810.h`, `board-rda8810.c` |
+
+- The driver would be `etnaviv`. It has no entry for the GC860 in its database and then asks the chip for its features. Linux has device tree nodes for the GC860 of two other processors (`jz4770.dtsi`, `mmp2.dtsi`).
+- The clock driver here already knows `CLK_GPU` and `RST_MEM_GPU`. Missing are the clock gate MEM bit 2, the reset AXI bit 4, a device tree node, and the options `CONFIG_DRM` and `CONFIG_DRM_ETNAVIV`. That is about 40 lines. This kernel builds with both options as modules (410 KB).
+- The GPU needs 2.5 MB of contiguous memory for its page tables. It would take them from the default CMA pool.
+- Debian 13 has the OpenGL part in its [Mesa package](https://packages.debian.org/trixie/armhf/libgl1-mesa-dri/filelist) (`etnaviv_dri.so`), and `ili9341_dri.so` for one type of SPI display. They need about 140 MB on the card. At 20 MHz, SPI limits a display with 320x240 pixels to about 16 pictures per second.
+- The GPU of the GCW Zero, a GC860 too, [runs `glmark2` with `etnaviv`](https://gist.github.com/pcercuei/c4cad0f6574cc7459173b09349626a21).
+- The display controller (`Gouda`) has no driver in Linux. The 40-pin header carries only some of its signals. It can also scale and rotate pictures and convert their colours. The processor also has a video decoder at `0x20830000` (interrupts 26 and 27), for which we found neither a driver nor documentation.
+
+To find out more, read the identity of the GPU first:
+
+1. Switch on the clock: write `0x800` to `0x209000C0` and `0x4` to `0x209000B4`. The clock is probably on already, because the manufacturer's kernel writes to the GPU without switching it on.
+2. Read `0x20080020` (type, should be `0x860`) and `0x20080024` (revision).
+
+Reading the GPU without its clock can freeze the board until the power is switched off, so run `sync` before. Keep away from the reset registers at `0x20900054` and `0x20900058`: bits next to those of the GPU reset the memory controller.
 
 ### Swap
 
