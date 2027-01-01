@@ -226,18 +226,32 @@ The CPU runs at 329, 395, 494 or 988 MHz and changes the speed by itself, depend
 
     rda8810pl-isa-12000000
     Adapter: ISA adapter
-    VBUS:          4.97 V
-    VBAT:          3.80 V
+    VBUS:          4.99 V
+    VBAT:          3.82 V
 
     cpu_thermal-isa-12000000
     Adapter: ISA adapter
-    temp1:        +29.2°C
+    temp1:        +48.0°C
 
-- The temperature does not come from the CPU itself, but from a sensor in the radio part of the same chip. `htop` shows it as the CPU's temperature. It rises by about 2 °C when the CPU is busy. It is not calibrated and measures in steps of 2.6 °C. The driver shows the average of the last 10 values. That tells whether the chip is cool, warm or hot, but not the exact temperature, and nothing above 70 °C.
-- There is no temperature in the first two minutes after a start.
-- `VBUS` is the 5 V input. If it falls clearly when the board or a USB device works hard, use a shorter cable or a better charger. `VBAT` is the battery rail of the power chip, about 3.8 V without a battery.
-- All values come from the modem firmware (`modem.bin`) that is in the image. With another build of it, the driver shows only the voltages.
-- `htop` saves your own settings in `~/.config/htop/htoprc`. If that file is older than these sensors, switch the two values on with F2, "Display options".
+The same values for your own scripts, in thousandths of a degree and of a volt:
+
+    cat /sys/class/thermal/thermal_zone0/temp
+    cat /sys/class/hwmon/hwmon*/in0_input
+    cat /sys/class/hwmon/hwmon*/in1_input
+
+- **Temperature:** it does not come from the CPU itself, which has no sensor that we know of, but from a sensor in the radio part of the same chip. `htop` shows it as the CPU's temperature. It measures in steps of 2.6 °C up to 85 °C, and the driver shows the average of the last 10 values. There is no temperature in the first two minutes after a start.
+- **Accuracy:** the sensor itself shows 15 °C too little, and the driver corrects that. The number comes from a comparison with a thermal camera on one board, which has a heatsink: 43 °C at idle and 50 °C under full load. The inside of the chip is somewhat warmer than its surface.
+- **`VBUS`** is the 5 V input. If it falls clearly when the board or a USB device works hard, use a shorter cable or a better charger.
+- **`VBAT`** is the battery rail of the power chip, about 3.8 V without a battery.
+- **Firmware:** all values come from the modem firmware (`modem.bin`) that is in the image. With another build of it, the driver shows only the voltages, and there is no protection against overheating.
+- **`htop`** saves your own settings in `~/.config/htop/htoprc`. If that file is older than these sensors, switch the two values on with F2, "Display options".
+
+If your board needs another correction, for example 12 °C, put this into a file `/etc/sensors.d/i96.conf` and run `sudo sensors -s`. The board does that by itself at every start:
+
+    chip "cpu_thermal-*"
+        set temp1_offset 12
+
+**Protection against overheating:** when the chip is above 75 °C and still gets warmer, the CPU gets slower step by step, down to 329 MHz. When the chip cools down, the CPU gets faster again, and below 70 °C it has its full speed. This works from the third minute after a start. The board never switches itself off. The tested board reached only 51 °C under full load, so the protection was tested with a changed correction, not with real heat.
 
 ### Clock
 

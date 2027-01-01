@@ -103,3 +103,4 @@ i96-0059-ARM-dts-rda8810pl-add-the-camera-port.patch
 i96-0060-hwmon-add-a-driver-for-the-RDA8810PL.patch
 i96-0061-ARM-dts-rda8810pl-add-the-temperature-and-voltage-sensors.patch
 i96-0062-ARM-show-the-CPU-frequency-in-proc-cpuinfo.patch
+i96-0063-ARM-dts-rda8810pl-slow-the-CPU-down-when-the-chip-gets-too-hot.patch

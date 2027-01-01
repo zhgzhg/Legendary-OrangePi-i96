@@ -29,9 +29,20 @@ The error comes from the way to the server: 5 ms of uncertainty are 17 ppm in 5 
 
 ## The temperature
 
-The datasheet of the RDA8810PL has no temperature sensor. The modem firmware uses one nevertheless, in the radio transceiver, and raises the core voltage above 50 °C. Its code shows the formula, `(raw * 26347 - 6012446) / 10000` with 8 bits for `raw`, and where it keeps the last 10 results. Linux can read that memory.
+The datasheet of the RDA8810PL has no temperature sensor. The modem firmware uses one nevertheless, in the radio transceiver, and raises the core voltage above 50 °C, about 65 °C in reality. Its code shows the formula, `(raw * 26347 - 6012446) / 10000` with 8 bits for `raw`, and where it keeps the last 10 results. Linux can read that memory.
 
-The first value comes 113 seconds after the start and is always 70, which is wrong, so the driver leaves it out. After that there is a new one every 2 to 4 seconds. Forty seconds of full load raised the average of the 10 values from 31.0 to 32.8 °C, and about half a minute later it was back at 31.0 °C.
+The first value comes 113 seconds after the start and is always 70, which is wrong, so the driver leaves it out. After that there is a new one every 2 to 4 seconds.
+
+A thermal camera showed how far the sensor is off. The chip had a heatsink, so the camera measured the side of the chip and the back of the board behind it. The load was `sha256sum /dev/zero`, and the room had 24 °C:
+
+| | Sensor | Side of the chip | Back of the board | Sensor too low by |
+|---|---|---|---|---|
+| Idle | 28.0 °C | 42.9 °C | 43 °C | 15.0 °C |
+| Full load for 4 minutes | 33.8 °C | 48 °C | 49 °C | 14.7 °C |
+| Full load for 8 minutes | 36.0 °C | 51 °C | 50 °C | 14.5 °C |
+| 2.5 minutes after the load | 32.5 °C | 49 °C | 47 °C | 15.5 °C |
+
+The error is nearly the same at all four points, so the driver adds 15 °C (`temp1_offset`). To repeat this with another board, write 0 to `/sys/class/hwmon/hwmon*/temp1_offset` first.
 
 The voltages come from the modem too, one sample for each command (0.75 ms). 600 samples of a steady 5 V input lay between 4.60 and 5.13 V, with an average of 4.95 V. The driver therefore takes the average of 16 samples.
 

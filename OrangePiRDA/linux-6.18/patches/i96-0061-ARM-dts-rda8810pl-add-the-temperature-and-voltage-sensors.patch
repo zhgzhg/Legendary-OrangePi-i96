@@ -4,20 +4,24 @@ Subject: [PATCH] ARM: dts: rda8810pl: add the temperature and voltage sensors
 
 On the Orange Pi i96, channel 6 of the ADC measures the 5 V input.
 ---
- arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 8 ++++++++
- arch/arm/boot/dts/unisoc/rda8810pl.dtsi             | 7 +++++++
- 2 files changed, 15 insertions(+)
+ arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 12 ++++++++++++
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi             |  8 ++++++++
+ 2 files changed, 20 insertions(+)
 
 diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
-index 1be326f..facc161 100644
+index 1be326f..3d8a3be 100644
 --- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
 +++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
-@@ -267,6 +267,14 @@ &crystal {
+@@ -267,6 +267,18 @@ &crystal {
  	status = "okay";
  };
  
-+/* The ADC sees the 5 V input through 510 and 100 kOhm */
++/*
++ * The ADC sees the 5 V input through 510 and 100 kOhm. The offset comes from a
++ * comparison with a thermal camera, between 43 and 50 degrees.
++ */
 +&hwmon {
++	rda,temperature-offset-millicelsius = <15000>;
 +	rda,supply-channel = <6>;
 +	full-ohms = <610000>;
 +	output-ohms = <100000>;
@@ -28,10 +32,10 @@ index 1be326f..facc161 100644
  &i2c1 {
  	status = "okay";
 diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
-index 0f14d10..902f16d 100644
+index 0f14d10..092f47c 100644
 --- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
 +++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
-@@ -104,6 +104,13 @@ sysctrl_md: system-controller@1a00000 {
+@@ -104,6 +104,14 @@ sysctrl_md: system-controller@1a00000 {
  			reg = <0x1a00000 0x1000>;
  		};
  
@@ -39,6 +43,7 @@ index 0f14d10..902f16d 100644
 +		hwmon: hwmon@2000000 {
 +			compatible = "rda,8810pl-hwmon";
 +			reg = <0x2000000 0x400000>;
++			#thermal-sensor-cells = <0>;
 +			status = "disabled";
 +		};
 +
