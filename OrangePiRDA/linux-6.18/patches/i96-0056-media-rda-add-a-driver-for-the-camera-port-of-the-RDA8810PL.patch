@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-Date: Fri, 1 Jan 2027 10:45:38 +0200
+Date: Fri, 1 Jan 2027 11:07:44 +0200
 Subject: [PATCH] media: rda: add a driver for the camera port of the RDA8810PL
 
 It replaces the driver of RDA Microelectronics for Linux 3.10, which uses
@@ -89,7 +89,7 @@ index 0000000..e3643c5
 +obj-$(CONFIG_VIDEO_RDA_CAMERA) += rda-camera.o
 diff --git a/drivers/media/platform/rda/rda-camera.c b/drivers/media/platform/rda/rda-camera.c
 new file mode 100644
-index 0000000..36a041b
+index 0000000..c7b7afe
 --- /dev/null
 +++ b/drivers/media/platform/rda/rda-camera.c
 @@ -0,0 +1,1238 @@
@@ -1208,7 +1208,7 @@ index 0000000..36a041b
 +{
 +	struct vb2_queue *q = &cam->queue;
 +
-+	/* No DMABUF: the reserved memory has no struct page */
++	/* VB2_DMABUF has not been tried */
 +	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 +	q->io_modes = VB2_MMAP | VB2_READ;
 +	q->lock = &cam->lock;

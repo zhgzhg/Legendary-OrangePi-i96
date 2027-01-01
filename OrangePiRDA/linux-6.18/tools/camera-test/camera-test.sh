@@ -25,13 +25,15 @@ report() { # title, 0 if good, details
 	if [ "$2" = 0 ]; then echo "ok      $1"; else echo "FAILED  $1: $3"; failed=$((failed + 1)); fi
 }
 counts() { sed -n 's/^RESULT: \([0-9]*\) good, \([0-9]*\) marked as errors, \([0-9]*\) DAMAGED.*/\1 \2 \3/p' "$tmp/log"; }
+streaming() { local i; for i in {1..500}; do ! grep -qs streaming "$tmp/log" || break; sleep .02; done; }
+counters() { v4l2-ctl --log-status > /dev/null 2>&1; dmesg | grep -o "pictures: .*" | tail -1; }
 run() { # title, expected "good errors damaged", options of cap, options of play
 	local i p; rm -f "$tmp/log"
 	./camtest play $4 n=0 keep=1 > /dev/null	# a camera between two pictures
 	timeout 30 ./camtest cap q=1 timeout=1500 $3 > "$tmp/log" 2>&1 & p=$!
-	for i in {1..60}; do ! grep -qs streaming "$tmp/log" || break; sleep .02; done
+	streaming
 	./camtest play $4 > /dev/null; wait $p
-	[ "$(counts)" = "$2" ]; report "$1" $? "$(counts) $(tail -1 "$tmp/log")"
+	[ "$(counts)" = "$2" ]; report "$1" $? "$(counts) $(tail -1 "$tmp/log") $(counters)"
 }
 late() { # title, expected, what the interrupts miss ("n first last short lack", see fakecam.c)
 	local p; timeout 30 ./camtest cap q=1 timeout=500 n=3 > "$tmp/log" 2>&1 & p=$!; sleep .15
@@ -70,6 +72,18 @@ load fake-sensor
 for s in "640 480" "1600 1200" "100 75" "162 120" "2048 16"; do
 	set -- $s; run "$1x$2" "2 0 0" "w=$1 h=$2 n=2" "w=$1 h=$2 n=2"
 done
+# The memory for the pictures belongs to other programs until a recording starts
+touch "$tmp/hold"; python3 -uc '
+import os, sys, time
+free = int(open("/proc/meminfo").read().split("MemAvailable:")[1].split()[0]) >> 10
+r = os.urandom(1 << 20); data = lambda i: r[i * 4096:] + r[:i * 4096]
+ram = [data(i) for i in range(free - 30)]; print("full")
+while os.path.exists(sys.argv[1]): time.sleep(.1)
+print(sum(b != data(i) for i, b in enumerate(ram)), "damaged")' "$tmp/hold" > "$tmp/ram" 2>&1 & p=$!
+for i in {1..300}; do ! grep -q full "$tmp/ram" || break; sleep .1; done
+i=$(awk '/^CmaFree/ { print int($2 / 1024) }' /proc/meminfo); [ "$i" -lt 10 ]; report "other programs use the memory for the pictures" $? "$i MB are free"
+run "1600x1200 with full RAM" "2 0 0" "w=1600 h=1200 n=2 timeout=9000" "w=1600 h=1200 n=2"
+rm "$tmp/hold"; wait $p; grep -q "^0 damaged" "$tmp/ram"; report "their data is still right" $? "$(tail -1 "$tmp/ram")"
 run "one picture too short" "4 1 0" "n=5" "n=5 short=2"
 run "one picture too long" "4 1 0" "n=5" "n=5 long=2"
 run "one picture empty" "4 0 0" "n=4" "n=5 short=2 lines=120"
@@ -90,7 +104,7 @@ echo 1 > /sys/module/fakesensor/parameters/fail
 echo 0 > /sys/module/fakesensor/parameters/fail; clean
 
 for i in fake-sensor fake-gc2035 fake-ov2640; do for j in 1 2 3; do
-	load $i; ./camtest cap w=640 h=480 n=1000 timeout=3000 > "$tmp/log" 2>&1 & p=$!; sleep .4
+	load $i; rm -f "$tmp/log"; ./camtest cap w=640 h=480 n=1000 timeout=3000 > "$tmp/log" 2>&1 & p=$!; streaming
 	i96-overlay unload $i; wait $p; clean; grep -q "STREAMOFF: No such device" "$tmp/log" && [ ! -e /dev/video0 ] && ! lsmod | grep -q ^rda_camera
 	report "$i is unloaded during a recording, $j" $? "$(tail -1 "$tmp/log")"
 done; done

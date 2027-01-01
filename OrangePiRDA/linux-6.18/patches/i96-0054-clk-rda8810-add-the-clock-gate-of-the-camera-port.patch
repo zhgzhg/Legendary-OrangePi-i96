@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-Date: Fri, 1 Jan 2027 10:45:38 +0200
+Date: Fri, 1 Jan 2027 11:07:44 +0200
 Subject: [PATCH] clk: rda8810: add the clock gate of the camera port
 
 It is on after a start, so nothing changes for a board without a camera.

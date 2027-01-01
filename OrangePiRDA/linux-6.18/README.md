@@ -5,7 +5,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | Works | Does not work yet |
 |---|---|
 | SD card, including TRIM | NAND |
-| USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
+| USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip's firmware has no such mode](#no-wifi-access-point)) |
 | [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
 | WiFi as a client | |
@@ -94,7 +94,7 @@ The driver's register values are RDA's, as published in [well0nez/RDA5991g_patch
 
 ### No WiFi access point
 
-The board cannot be a WiFi access point (hotspot), with any kernel. The firmware in the ROM of its RDA5991G chip calls itself `Compiled for mode: BSS/IBSS STA`: it can join a network, but it has no code that lets another device join. The chip confirms all settings for an access point and then sends nothing.
+The board's own WiFi cannot be an access point (hotspot). The firmware in the ROM of its RDA5991G chip calls itself `Compiled for mode: BSS/IBSS STA`: it can join a network, but it has no code that lets another device join. The chip confirms all settings for an access point and then sends nothing. Changing that would take new code for the chip itself, see [what is known about it](tools/MEASURING.md#the-access-point).
 
 The WiFi driver therefore offers only the client mode, and `nmcli dev wifi hotspot` answers `Device 'wlan0' supports neither AP nor Ad-Hoc mode`. For a hotspot you need a [USB WiFi adapter](#usb-wifi-adapters).
 
@@ -376,10 +376,24 @@ Apart from the direction, contacts 1 to 22 have the same meaning on the board an
 
 The board cannot leave contact 10 without voltage, because the same supply feeds the camera pins of the processor. The OV2640 has its own regulator for the core, so it may run without contact 10, but nobody tried. Otherwise it needs about 1.3 V from outside.
 
-#### Taking pictures
+#### Switching the camera port on and off
+
+The camera port is off by default: no driver is loaded and its supply is off. The overlay for your sensor switches it on, without a restart:
+
+    sudo i96-overlay load /usr/local/share/i96-overlays/gc2035.dts   # on, until the next start
+    sudo i96-overlay unload gc2035                                   # off
+
+To switch it on at each start, copy the overlay to `/etc/i96-overlays`. Delete it there to go back:
 
     sudo cp /usr/local/share/i96-overlays/gc2035.dts /etc/i96-overlays/
-    sudo i96-overlay load /etc/i96-overlays/gc2035.dts
+    sudo rm /etc/i96-overlays/gc2035.dts
+
+The pictures need up to 20 MB of RAM, enough for five of 1600x1200. Only a recording takes this memory away from other programs, even if the port is always on. That took less than 0.1 seconds in a test, and 0.6 to 1.5 seconds with a full RAM.
+
+#### Taking pictures
+
+With the overlay loaded:
+
     sudo apt install v4l-utils
     v4l2-ctl --list-formats-ext --list-ctrls-menus
     v4l2-ctl --set-fmt-video=width=640,height=480,pixelformat=YUYV --stream-mmap --stream-skip=10 --stream-count=1 --stream-to=picture.yuv
@@ -390,10 +404,10 @@ If pictures are missing or damaged, `v4l2-ctl --log-status; dmesg | tail` shows 
 
 - The GC2035 offers 1600x1200, 640x480, 320x240 and 160x120 in YUYV, and settings for brightness, white balance, mirrored pictures and a test picture. The OV2640 uses the driver that Linux has for it, in YUYV and RGB565.
 - For another sensor with an 8 bit parallel output, copy one of the examples and change it. The kernel also has drivers for the GC0308, OV2659, OV5640 and OV7740.
-- The pictures go to 20 MB of RAM that only the camera uses. That is enough for five pictures of 1600x1200.
 
 #### For developers
 
+- The last 20 MB of the RAM are a CMA pool (`camera@8ec00000`). Linux uses them for programs and the file cache, and moves that data elsewhere when a program asks the camera driver for buffers. The manufacturer's kernel reserves them for the camera and the video decoder all the time.
 - The supply `v_cam` feeds the camera pins of the processor, GPIO_B 10 to 23, and contact 10. Without it, the pins only seem to work while RESET is not low: its pull-up resistor then feeds all of them a little. The modem firmware switches the supply, and can only make 1.8 V or 2.8 V of it. Its setting is 1.8 V, so the signals of the processor should be 1.8 V too, while contact 11 gives the camera 2.8 V for its pins. Nobody has measured the levels.
 - The 2.8 V for the camera come on together with the 2.8 V of the 40-pin header.
 - The sensor is on `/dev/i2c-0`, together with the WiFi chip. An OV2640 has the address 0x30, a GC2035 0x3c.

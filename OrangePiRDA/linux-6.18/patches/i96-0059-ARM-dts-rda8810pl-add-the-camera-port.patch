@@ -1,35 +1,40 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-Date: Fri, 1 Jan 2027 10:45:38 +0200
+Date: Fri, 1 Jan 2027 11:07:44 +0200
 Subject: [PATCH] ARM: dts: rda8810pl: add the camera port
 
 It is disabled. On the Orange Pi i96, a device tree overlay enables it and
-describes the camera on the connector J14. The pictures go to the 20 MB of
-RAM that the manufacturer's kernel reserves for the camera and the video
-decoder, because the 16 MB of the CMA pool are needed by the SD card.
+describes the camera on the connector J14.
+
+The pictures go to the last 20 MB of RAM, a CMA pool of their own, because
+the SD card needs the 16 MB of the other one. While the camera does not
+record, programs can use this memory.
 ---
- .../dts/unisoc/rda8810pl-orangepi-i96.dts     | 36 +++++++++++++++++--
- arch/arm/boot/dts/unisoc/rda8810pl.dtsi       | 19 ++++++++++
- 2 files changed, 52 insertions(+), 3 deletions(-)
+ .../dts/unisoc/rda8810pl-orangepi-i96.dts     | 39 +++++++++++++++++--
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi       | 19 +++++++++
+ 2 files changed, 55 insertions(+), 3 deletions(-)
 
 diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
-index 940aebb..3ac48e3 100644
+index 92bb8ea..1be326f 100644
 --- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
 +++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
-@@ -66,6 +66,13 @@ linux,cma {
+@@ -69,6 +69,16 @@ linux,cma {
  			alloc-ranges = <0x80000000 0x4000000>;
  			linux,cma-default;
  		};
 +
-+		/* The 20 MB that memory@80000000 leaves out */
++		/*
++		 * Programs and the file cache use this memory too. The camera
++		 * port takes it from them while it records.
++		 */
 +		camera_memory: camera@8ec00000 {
 +			compatible = "shared-dma-pool";
-+			no-map;
++			reusable;
 +			reg = <0x8ec00000 0x1400000>;
 +		};
  	};
  
  	header_pins: gpio-range {
-@@ -146,7 +153,7 @@ &gpiob {
+@@ -149,7 +159,7 @@ &gpiob {
  	gpio-line-names =
  		/*  0 */ "", "", "", "",
  		/*  4 */ "", "", "PIN_19", "PIN_21",
@@ -38,7 +43,7 @@ index 940aebb..3ac48e3 100644
  		/* 12 */ "", "", "", "",
  		/* 16 */ "", "", "", "",
  		/* 20 */ "", "", "", "",
-@@ -157,7 +164,7 @@ &gpiob {
+@@ -160,7 +170,7 @@ &gpiob {
  
  &pinmux_b {
  	pinctrl-single,gpio-range =
@@ -47,7 +52,7 @@ index 940aebb..3ac48e3 100644
  		<&header_pins 24 1 1>;
  };
  
-@@ -224,12 +231,24 @@ regulators {
+@@ -227,12 +237,24 @@ regulators {
  		 * V_LCD supplies the pins of the LCD interface: 24 and 28 to
  		 * 34 of the 40-pin header. Without it they have no output.
  		 */
@@ -73,7 +78,7 @@ index 940aebb..3ac48e3 100644
  	};
  };
  
-@@ -290,6 +309,17 @@ &i2s {
+@@ -293,6 +315,17 @@ &i2s {
  	pinctrl-0 = <&i2s_pins>;
  };
  

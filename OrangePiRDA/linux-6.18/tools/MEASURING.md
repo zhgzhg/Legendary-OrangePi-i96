@@ -52,6 +52,16 @@ The chip has no access point mode. This is how that was found:
 
 As a check of the method, the same PC did find an ad hoc network that the chip sent during these tests. The chip stopped answering soon after, so the driver does not offer that mode either.
 
+**Could the chip learn it?** Perhaps. The following comes from reading the ROM and the manufacturer's driver, and nobody has tried it:
+
+- The chip accepts new code. The two WIDs above also write memory, and the manufacturer's driver loads its corrections that way, without a signature. A unit at `0x20040000` replaces single words of the ROM. 15 of its 16 places are taken. About 21 KB of RAM look free.
+- The ad hoc mode already sends beacons, answers searches and keeps a list of other devices. The instruction at `0x1EB48` decides whether these frames say "ad hoc" or "access point".
+- Missing are the answers to a device that wants to join, the address format of an access point, WPA2 keys for several devices, and a store for the data of sleeping phones. Without the last two it would be an open and unreliable network.
+- Nobody knows why the chip stopped answering. All errors of its processor end in an endless loop at `0x78`, so a crash of the firmware would look like that.
+- Whether the radio hardware accepts and confirms the frames of such devices in ad hoc mode can only be found out by trying.
+
+Ad hoc mode alone is less work, but of little use: Android's `wpa_supplicant` ignores such networks.
+
 ### USB WiFi adapters
 
 Each adapter was a hotspot at channel 6, the RTL8812AU also at channel 36. A phone next to the board downloaded a file of 20 MB of random data from `python3 -m http.server`. The counters come from `nstat` and `iw dev NAME station dump`. Use a new file name for each download, or the phone takes the file from its cache.
@@ -214,11 +224,16 @@ There was no camera, so the board played one. Its camera pins can be GPIOs while
     make KERNEL=~/i96-build/linux-6.18.71 ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-
     sudo ./camera-test.sh
 
-It runs 50 tests in about a minute, and all of them passed:
+It runs 53 tests in about two minutes, and all of them passed:
 
 - All orders of Y, U and V, RGB565 and grey, with normal and with inverted signals, from 100x75 to 1600x1200, without a wrong byte.
 - Pictures that are empty, too short or too long, a cable that is pulled out, a program that is too slow, and interrupts that come after the next picture has begun. A damaged picture was always marked as one, and the next one was right.
 - Both sensor drivers, `v4l2-compliance`, and overlays that are unloaded during a recording.
+- A recording of 1600x1200 while another program fills the RAM with random data. The camera got its memory, and the data of the program stayed right.
+
+Small pictures with a pause of only 2 ms were recorded while the board was busy: 500 while it read the SD card, 626 with two programs that only calculate, and 535 while login sessions started and ended. All were right. Once, in some 2000 recordings and pictures of all tests, a picture was marked as damaged for a reason that was not found. Do not log in to the board during the tests, its single CPU is busy for seconds then.
+
+Before Linux got the last 20 MB of the RAM, which the manufacturer's kernel keeps for the camera and the video decoder, they were filled with random data. Nothing had changed after a minute in which the WiFi was switched off and on, searched for networks, and the SD card was read.
 
 The GC2035 driver writes the same values as the manufacturer's: all 265 registers were compared for each of the four sizes. The clock for the sensor was right at 13 rates from 1.6 to 50 MHz, measured by reading its pin 16384 times at known moments.
 
