@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 12:09:54 +0200
+Subject: [PATCH] ARM: show the CPU frequency in /proc/cpuinfo
+
+htop reads the frequency from sysfs. When one read takes longer than
+0.5 ms, it takes sysfs for slow, and uses /proc/cpuinfo for the next 30
+refreshes. A Cortex-A5 at 329 MHz needs 0.3 to 0.4 ms for a read, and
+sometimes more, so htop showed "N/A" for 45 seconds again and again.
+
+Add the line "cpu MHz" that x86 has. Without cpufreq it is left out.
+---
+ arch/arm/kernel/setup.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm/kernel/setup.c b/arch/arm/kernel/setup.c
+index 0bfd66c..74c7924 100644
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -21,6 +21,7 @@
+ #include <linux/of.h>
+ #include <linux/of_fdt.h>
+ #include <linux/cpu.h>
++#include <linux/cpufreq.h>
+ #include <linux/interrupt.h>
+ #include <linux/smp.h>
+ #include <linux/proc_fs.h>
+@@ -1259,6 +1260,7 @@ static const char *hwcap2_str[] = {
+ static int c_show(struct seq_file *m, void *v)
+ {
+ 	int i, j;
++	unsigned int freq;
+ 	u32 cpuid;
+ 
+ 	for_each_online_cpu(i) {
+@@ -1281,6 +1283,11 @@ static int c_show(struct seq_file *m, void *v)
+ 			   loops_per_jiffy / (500000/HZ),
+ 			   (loops_per_jiffy / (5000/HZ)) % 100);
+ #endif
++		freq = cpufreq_quick_get(i);
++		if (freq)
++			seq_printf(m, "cpu MHz\t\t: %u.%03u\n",
++				   freq / 1000, freq % 1000);
++
+ 		/* dump out the processor features */
+ 		seq_puts(m, "Features\t: ");
+ 

@@ -14,7 +14,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header | |
 | [Sound over I2S](#sound-over-i2s) on the 40-pin header | |
-| LEDs, CPU frequency scaling | |
+| LEDs, CPU frequency scaling, [temperature and voltages](#temperature-and-voltages) | |
 | Swap file with compression in memory (zswap), Docker | |
 | Serial console, restart | |
 
@@ -37,13 +37,13 @@ The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, a
 
 - `series`, `patches/`: the patches on top of Linux 6.18.71, in order
   - `rda-mmc-*`: RDA8810PL support by [pantavisor/meta-orangepi-i96](https://github.com/pantavisor/meta-orangepi-i96)
-  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, the camera connector, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
+  - `i96-*`: USB host, fixes for webcams and USB WiFi adapters, GPIO, SPI, I2C, I2S, the camera connector, Bluetooth, general purpose outputs, LEDs, CPU frequency scaling, the temperature and voltage sensors, the crystal trim, loading device tree overlays, fixes for the SD, serial and WiFi drivers, and the WiFi driver's change to 6.18
 - `i96_defconfig`: the kernel configuration
 - `build-kernel.sh`: builds the kernel
 - `boot/boot.cmd`: the script for the vendor's U-Boot, see [Bootloader](#bootloader)
 - `image/`: builds the Debian 13 (trixie) SD card image
 - `tools/regdump.py`: prints hardware registers, for debugging
-- `tools/MEASURING.md`: how the clock, WiFi, Bluetooth, USB, I2S, the camera port, swap and SD card were measured, with the tools for it
+- `tools/MEASURING.md`: how the clock, the temperature, WiFi, Bluetooth, USB, I2S, the camera port, swap and SD card were measured, with the tools for it
 
 ## Building
 
@@ -220,11 +220,32 @@ The CPU runs at 329, 395, 494 or 988 MHz and changes the speed by itself, depend
 
 `ondemand` is the default, `powersave` keeps the lowest speed.
 
+### Temperature and voltages
+
+`htop` shows the temperature and the frequency of the CPU, and `sensors` shows all values:
+
+    rda8810pl-isa-12000000
+    Adapter: ISA adapter
+    VBUS:          4.97 V
+    VBAT:          3.80 V
+
+    cpu_thermal-isa-12000000
+    Adapter: ISA adapter
+    temp1:        +29.2°C
+
+- The temperature does not come from the CPU itself, but from a sensor in the radio part of the same chip. `htop` shows it as the CPU's temperature. It rises by about 2 °C when the CPU is busy. It is not calibrated and measures in steps of 2.6 °C. The driver shows the average of the last 10 values. That tells whether the chip is cool, warm or hot, but not the exact temperature, and nothing above 70 °C.
+- There is no temperature in the first two minutes after a start.
+- `VBUS` is the 5 V input. If it falls clearly when the board or a USB device works hard, use a shorter cable or a better charger. `VBAT` is the battery rail of the power chip, about 3.8 V without a battery.
+- All values come from the modem firmware (`modem.bin`) that is in the image. With another build of it, the driver shows only the voltages.
+- `htop` saves your own settings in `~/.config/htop/htoprc`. If that file is older than these sensors, switch the two values on with F2, "Display options".
+
 ### Clock
 
 The board's clock and its radio depend on a 26 MHz crystal, which ran 53 ppm slow on the tested board. The device tree corrects this with `rda,trim`, from 0 to 127; a higher value is faster. To try another value until the next restart:
 
     echo 120 | sudo tee /sys/devices/platform/modem@10000000/11a0c000.crystal/trim
+
+Do not do this in a loop. If it happens while the modem reads the temperature, the modem can hang, and the board then needs a restart. A test needed thousands of changes for that.
 
 ### The 40-pin header
 

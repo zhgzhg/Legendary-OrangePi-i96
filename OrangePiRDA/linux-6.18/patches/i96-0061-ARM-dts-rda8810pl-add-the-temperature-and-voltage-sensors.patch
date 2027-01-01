@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 11:51:25 +0200
+Subject: [PATCH] ARM: dts: rda8810pl: add the temperature and voltage sensors
+
+On the Orange Pi i96, channel 6 of the ADC measures the 5 V input.
+---
+ arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts | 8 ++++++++
+ arch/arm/boot/dts/unisoc/rda8810pl.dtsi             | 7 +++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+index 1be326f..facc161 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
++++ b/arch/arm/boot/dts/unisoc/rda8810pl-orangepi-i96.dts
+@@ -267,6 +267,14 @@ &crystal {
+ 	status = "okay";
+ };
+ 
++/* The ADC sees the 5 V input through 510 and 100 kOhm */
++&hwmon {
++	rda,supply-channel = <6>;
++	full-ohms = <610000>;
++	output-ohms = <100000>;
++	status = "okay";
++};
++
+ /* Bus 0: hosts the RDA599x WiFi/BT combo control interface. */
+ &i2c1 {
+ 	status = "okay";
+diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+index 0f14d10..902f16d 100644
+--- a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
++++ b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
+@@ -104,6 +104,13 @@ sysctrl_md: system-controller@1a00000 {
+ 			reg = <0x1a00000 0x1000>;
+ 		};
+ 
++		/* The memory of the modem, whose firmware reads the sensors */
++		hwmon: hwmon@2000000 {
++			compatible = "rda,8810pl-hwmon";
++			reg = <0x2000000 0x400000>;
++			status = "disabled";
++		};
++
+ 		gpioc: gpioc@1a08000 {
+ 			compatible = "rda,8810pl-gpio";
+ 			reg = <0x1a08000 0x1000>;

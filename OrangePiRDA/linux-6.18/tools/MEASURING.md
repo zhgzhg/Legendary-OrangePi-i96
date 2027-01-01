@@ -1,4 +1,4 @@
-# How the clock, WiFi, Bluetooth, USB, I2S, the camera port, swap and SD card were measured
+# How the clock, the temperature, WiFi, Bluetooth, USB, I2S, the camera port, swap and SD card were measured
 
 Apart from `camera-test/`, these tools need nothing but the Debian 13 image. Copy them to the board and run them there. All results are from one board; yours can differ.
 
@@ -26,6 +26,16 @@ The error comes from the way to the server: 5 ms of uncertainty are 17 ppm in 5 
 | Error | -65.6 ppm | -53.5 ppm | -33.9 ppm | -18.6 ppm | -4.0 ppm |
 
 61 is the modem firmware's value when it finds no calibration data, 127 is the highest. To find the value for your board, write it to `trim` (see the [README](../README.md#clock)), measure, and put the best one into the device tree as `rda,trim`.
+
+## The temperature
+
+The datasheet of the RDA8810PL has no temperature sensor. The modem firmware uses one nevertheless, in the radio transceiver, and raises the core voltage above 50 °C. Its code shows the formula, `(raw * 26347 - 6012446) / 10000` with 8 bits for `raw`, and where it keeps the last 10 results. Linux can read that memory.
+
+The first value comes 113 seconds after the start and is always 70, which is wrong, so the driver leaves it out. After that there is a new one every 2 to 4 seconds. Forty seconds of full load raised the average of the 10 values from 31.0 to 32.8 °C, and about half a minute later it was back at 31.0 °C.
+
+The voltages come from the modem too, one sample for each command (0.75 ms). 600 samples of a steady 5 V input lay between 4.60 and 5.13 V, with an average of 4.95 V. The driver therefore takes the average of 16 samples.
+
+**Stay away from the radio's SPI controller (`0x11a0c000`) while the modem runs.** Reading its registers without a pause, and writing the crystal trim without a pause, both stopped the modem within seconds: no more temperatures, and no answer to any command. The network over USB went on, but Linux could not switch the supplies of the board any more. Only a restart helps.
 
 ## WiFi
 

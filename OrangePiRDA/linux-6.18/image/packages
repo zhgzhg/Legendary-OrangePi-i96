@@ -14,7 +14,7 @@ firmware-misc-nonfree firmware-realtek firmware-zd1211 dnsmasq-base nftables
 # Bluetooth, and sound on Bluetooth speakers
 bluez bluez-alsa-utils libasound2-plugin-bluez mpg123
 # hardware
-usbutils lshw gpiod python3-libgpiod i2c-tools python3-smbus alsa-utils
+usbutils lshw htop lm-sensors gpiod python3-libgpiod i2c-tools python3-smbus alsa-utils
 u-boot-tools trace-cmd device-tree-compiler
 # tools and development
 vim git rsync xz-utils unzip build-essential pkg-config cmake autoconf libtool

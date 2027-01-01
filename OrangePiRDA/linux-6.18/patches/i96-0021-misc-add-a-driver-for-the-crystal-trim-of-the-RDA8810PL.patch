@@ -12,8 +12,8 @@ Set it from the device tree, and allow changes through sysfs.
  arch/arm/boot/dts/unisoc/rda8810pl.dtsi |   7 +
  drivers/misc/Kconfig                    |  10 ++
  drivers/misc/Makefile                   |   1 +
- drivers/misc/rda-crystal.c              | 195 ++++++++++++++++++++++++
- 4 files changed, 213 insertions(+)
+ drivers/misc/rda-crystal.c              | 197 ++++++++++++++++++++++++
+ 4 files changed, 215 insertions(+)
  create mode 100644 drivers/misc/rda-crystal.c
 
 diff --git a/arch/arm/boot/dts/unisoc/rda8810pl.dtsi b/arch/arm/boot/dts/unisoc/rda8810pl.dtsi
@@ -69,10 +69,10 @@ index 8467089..83ac79b 100644
  obj-$(CONFIG_TI_FPC202)		+= ti_fpc202.o
 diff --git a/drivers/misc/rda-crystal.c b/drivers/misc/rda-crystal.c
 new file mode 100644
-index 0000000..0194ee1
+index 0000000..b1df738
 --- /dev/null
 +++ b/drivers/misc/rda-crystal.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,197 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Trim of the 26 MHz crystal of the RDA8810PL
@@ -86,8 +86,10 @@ index 0000000..0194ee1
 + * then be off by more than the 20 ppm that WiFi and Bluetooth allow.
 + *
 + * The transceiver is only reachable through the modem's radio SPI controller.
-+ * The modem does not use it after its start, as long as it does not look for
-+ * a mobile network.
++ * Two minutes after its start, the modem begins to read a temperature sensor
++ * with it, every 2 to 4 seconds and without a lock. If a change of the trim
++ * comes at the same moment, the modem can hang. That took thousands of changes
++ * in a test, and the one at the start comes long before.
 + */
 +
 +#include <linux/bitfield.h>

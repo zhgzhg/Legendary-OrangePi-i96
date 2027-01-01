@@ -30,6 +30,10 @@ Versions up to 1.37 were released by the original author in [TheRemote/Legendary
 - Debian 13: a swap file of up to 512 MB, created at the first start. The kernel compresses swapped memory in RAM first (zswap), and writes to the SD card only when that is full. In a test with 210 MB in use, the board kept working and wrote nothing to the card; without zswap it wrote 80 MB and stopped answering.
 - Debian 13: WiringPi and its `gpio` command, from [zhgzhg/WiringOP-i96](https://github.com/zhgzhg/WiringOP-i96). It now works with both kernels and with all 30 GPIO pins, including interrupts, software PWM, SPI and I2C. The LEDs have numbers too: wPi 32, 33 and 35.
 - Debian 13: the Python library OPi.GPIO, from [Farnsworth9qc/OPi.GPIO](https://github.com/Farnsworth9qc/OPi.GPIO), and access to the GPIO pins for users in the group `gpio`.
+- Linux 6.18: the temperature of the chip, the voltage of the 5 V input and the battery voltage, for `sensors` and `htop`. The values come from the modem firmware. The temperature is not calibrated and has steps of 2.6 °C.
+- Linux 6.18: the kernel counts how much each program reads and writes, so the I/O page of `htop` shows it. It can also count how long a program waits for the disk, which is off: `sysctl kernel.task_delayacct=1` switches it on.
+- Linux 6.18: the CPU frequency in `/proc/cpuinfo`. `htop` needs it, because it often finds the other way to read the frequency too slow on this CPU and then showed "N/A".
+- Debian 13: `htop`, which also shows the CPU's frequency and temperature, and `sensors` (`lm-sensors`).
 - Linux 6.18: the three green LEDs as `green:led2`, `green:led3` and `green:led5`, and the general purpose outputs.
 - Documentation: a [diagram of the 40-pin header](README.md#40-pin-header) with all pin numbers, the voltage (2.8 V), the pins that need care and the numbers of the LEDs, and a warning about the wrong pinout picture on orangepi.org.
 - Documentation: where the [bootloader](OrangePiRDA/linux-6.18/README.md#bootloader) sits on the SD card, what happens at a start, and why it stays at U-Boot 2012.04.

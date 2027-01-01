@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 11:51:25 +0200
+Subject: [PATCH] hwmon: add a driver for the RDA8810PL
+
+It gives the temperature of the chip, the supply voltage of the board and
+the battery voltage.
+
+The datasheet does not mention a temperature sensor, but the radio
+transceiver of the modem has one, and the modem firmware reads it every 4
+seconds. There is no command that returns the value, so the driver takes it
+from the memory of the modem, if it knows the build of the firmware.
+
+The sensor is coarse and not calibrated: one step is 2.6 degrees. That is
+enough to see whether the chip is cool, warm or hot.
+---
+ drivers/hwmon/Kconfig           |  11 ++
+ drivers/hwmon/Makefile          |   1 +
+ drivers/hwmon/rda8810pl-hwmon.c | 268 ++++++++++++++++++++++++++++++++
+ include/linux/rda-mdsys.h       |   2 +
+ 4 files changed, 282 insertions(+)
+ create mode 100644 drivers/hwmon/rda8810pl-hwmon.c
+
+diff --git a/drivers/hwmon/Kconfig b/drivers/hwmon/Kconfig
+index d8509ba..77359ba 100644
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -1918,6 +1918,17 @@ config SENSORS_RASPBERRYPI_HWMON
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called raspberrypi-hwmon.
+ 
++config SENSORS_RDA8810PL
++	tristate "RDA8810PL temperature and supply voltages"
++	depends on RDA_MDSYS
++	help
++	  If you say yes here you get the temperature and the supply voltages
++	  of boards with an RDA8810PL, such as the Orange Pi i96. They come
++	  from the modem firmware, which the boot loader has to start.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called rda8810pl-hwmon.
++
+ config SENSORS_SA67MCU
+ 	tristate "Kontron sa67mcu hardware monitoring driver"
+ 	depends on MFD_SL28CPLD || COMPILE_TEST
+diff --git a/drivers/hwmon/Makefile b/drivers/hwmon/Makefile
+index 73b2abd..a10a06a 100644
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -198,6 +198,7 @@ obj-$(CONFIG_SENSORS_PT5161L)	+= pt5161l.o
+ obj-$(CONFIG_SENSORS_PWM_FAN)	+= pwm-fan.o
+ obj-$(CONFIG_SENSORS_QNAP_MCU_HWMON)	+= qnap-mcu-hwmon.o
+ obj-$(CONFIG_SENSORS_RASPBERRYPI_HWMON)	+= raspberrypi-hwmon.o
++obj-$(CONFIG_SENSORS_RDA8810PL)	+= rda8810pl-hwmon.o
+ obj-$(CONFIG_SENSORS_SA67MCU)	+= sa67mcu-hwmon.o
+ obj-$(CONFIG_SENSORS_SBTSI)	+= sbtsi_temp.o
+ obj-$(CONFIG_SENSORS_SBRMI)	+= sbrmi.o
+diff --git a/drivers/hwmon/rda8810pl-hwmon.c b/drivers/hwmon/rda8810pl-hwmon.c
+new file mode 100644
+index 0000000..93fdf01
+--- /dev/null
++++ b/drivers/hwmon/rda8810pl-hwmon.c
+@@ -0,0 +1,268 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Temperature and supply voltages of the RDA8810PL
++ *
++ * The modem firmware reads a temperature sensor in the radio transceiver every
++ * 4 seconds and keeps the last 10 values, in degrees Celsius, in its memory.
++ * It has no command that returns them, so this driver reads them from there.
++ * It must not ask the sensor itself: the modem uses the transceiver without a
++ * lock, and hangs if somebody else interferes.
++ *
++ * The voltages come from the ADC of the PMU, which only the modem can read.
++ */
++
++#include <linux/err.h>
++#include <linux/hwmon.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/rda-mdsys.h>
++#include <linux/string.h>
++
++#define TEMP_SAMPLES		10
++#define SUPPLY_SAMPLES		16
++
++/* Reply to RDA_MDSYS_GEN_CMD_BP_INFO */
++#define BP_INFO_SIZE		64
++#define BP_INFO_BUILD		32
++
++enum { IN_SUPPLY, IN_BATTERY };
++
++/* Where a build of the modem firmware keeps the temperature */
++struct rda_hwmon_firmware {
++	const char *build;
++	u32 count;		/* u8: 0 after a start, goes on with 10 after 255 */
++	u32 samples;		/* s8[TEMP_SAMPLES] */
++};
++
++static const struct rda_hwmon_firmware rda_hwmon_firmwares[] = {
++	{ "2017-02-22_14:17:31", 0x1fdcf7, 0x1fddac },
++};
++
++struct rda_hwmon {
++	void __iomem *count;
++	void __iomem *samples;
++	u32 channel;		/* of the ADC, for the supply */
++	u32 full_ohms;
++	u32 output_ohms;
++};
++
++/*
++ * One step of the sensor is 2.6 degrees, and the values jump between two
++ * steps. The average of all samples shows more.
++ */
++static int rda_hwmon_temp_read(struct device *dev, enum hwmon_sensor_types type,
++			       u32 attr, int channel, long *val)
++{
++	struct rda_hwmon *hw = dev_get_drvdata(dev);
++	int i, n = 0, sum = 0;
++	u8 count;
++
++	/*
++	 * The modem begins about two minutes after its start. The first value
++	 * is wrong, it is there until the 11th replaces it.
++	 */
++	count = readb(hw->count);
++	for (i = count > TEMP_SAMPLES ? 0 : 1; i < min(count, TEMP_SAMPLES); i++) {
++		sum += (s8)readb(hw->samples + i);
++		n++;
++	}
++	if (!n)
++		return -ENODATA;
++
++	*val = sum * 1000 / n;
++	return 0;
++}
++
++static const struct hwmon_ops rda_hwmon_temp_ops = {
++	.visible = 0444,
++	.read = rda_hwmon_temp_read,
++};
++
++static const struct hwmon_channel_info * const rda_hwmon_temp_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_chip_info rda_hwmon_temp_chip = {
++	.ops = &rda_hwmon_temp_ops,
++	.info = rda_hwmon_temp_info,
++};
++
++/*
++ * One sample of the ADC is up to 7 % off. The modem only averages those of the
++ * battery itself.
++ */
++static int rda_hwmon_supply_read(struct rda_hwmon *hw, long *val)
++{
++	u32 mv = 0, sum = 0;
++	int i, ret;
++
++	for (i = 0; i < SUPPLY_SAMPLES; i++) {
++		ret = rda_mdsys_cmd(RDA_MDSYS_PM_MOD, RDA_MDSYS_PM_CMD_ADC_VALUE,
++				    &hw->channel, sizeof(hw->channel),
++				    &mv, sizeof(mv));
++		if (ret)
++			return ret;
++
++		/* The channel is switched off */
++		if (mv >= 0xffff)
++			return -ENODATA;
++
++		sum += mv;
++	}
++
++	*val = div_u64((u64)sum * hw->full_ohms,
++		       hw->output_ohms * SUPPLY_SAMPLES);
++	return 0;
++}
++
++static int rda_hwmon_in_read(struct device *dev, enum hwmon_sensor_types type,
++			     u32 attr, int channel, long *val)
++{
++	struct rda_hwmon *hw = dev_get_drvdata(dev);
++	u32 mv = 0;
++	int ret;
++
++	if (channel == IN_SUPPLY)
++		return rda_hwmon_supply_read(hw, val);
++
++	ret = rda_mdsys_cmd(RDA_MDSYS_PM_MOD, RDA_MDSYS_PM_CMD_BATT_VOLT,
++			    NULL, 0, &mv, sizeof(mv));
++	if (ret)
++		return ret;
++
++	*val = mv;
++	return 0;
++}
++
++static int rda_hwmon_in_read_string(struct device *dev,
++				    enum hwmon_sensor_types type, u32 attr,
++				    int channel, const char **str)
++{
++	*str = channel == IN_BATTERY ? "VBAT" : "VBUS";
++	return 0;
++}
++
++static umode_t rda_hwmon_in_visible(const void *data,
++				    enum hwmon_sensor_types type, u32 attr,
++				    int channel)
++{
++	const struct rda_hwmon *hw = data;
++
++	return channel == IN_SUPPLY && !hw->output_ohms ? 0 : 0444;
++}
++
++static const struct hwmon_ops rda_hwmon_in_ops = {
++	.is_visible = rda_hwmon_in_visible,
++	.read = rda_hwmon_in_read,
++	.read_string = rda_hwmon_in_read_string,
++};
++
++static const struct hwmon_channel_info * const rda_hwmon_in_info[] = {
++	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL,
++			   HWMON_I_INPUT | HWMON_I_LABEL),
++	NULL
++};
++
++static const struct hwmon_chip_info rda_hwmon_in_chip = {
++	.ops = &rda_hwmon_in_ops,
++	.info = rda_hwmon_in_info,
++};
++
++/* The addresses are only right for the firmware they were found in */
++static int rda_hwmon_find_temp(struct platform_device *pdev,
++			       struct rda_hwmon *hw)
++{
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	const struct rda_hwmon_firmware *fw = NULL;
++	struct device *dev = &pdev->dev;
++	char info[BP_INFO_SIZE + 1] = {};
++	int i, ret;
++
++	if (!res)
++		return -EINVAL;
++
++	ret = rda_mdsys_cmd(RDA_MDSYS_GEN_MOD, RDA_MDSYS_GEN_CMD_BP_INFO,
++			    NULL, 0, info, BP_INFO_SIZE);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(rda_hwmon_firmwares); i++)
++		if (!strcmp(info + BP_INFO_BUILD, rda_hwmon_firmwares[i].build))
++			fw = &rda_hwmon_firmwares[i];
++	if (!fw) {
++		dev_info(dev, "no temperature, unknown modem firmware \"%*pE\"\n",
++			 (int)strlen(info + BP_INFO_BUILD), info + BP_INFO_BUILD);
++		return -ENODEV;
++	}
++
++	if (fw->samples + TEMP_SAMPLES > resource_size(res))
++		return -EINVAL;
++
++	hw->count = devm_ioremap(dev, res->start + fw->count, 1);
++	hw->samples = devm_ioremap(dev, res->start + fw->samples, TEMP_SAMPLES);
++	if (!hw->count || !hw->samples)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static int rda_hwmon_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device *hwmon;
++	struct rda_hwmon *hw;
++	int ret;
++
++	if (!rda_mdsys_running())
++		return dev_err_probe(dev, -ENODEV, "the modem is not running\n");
++
++	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
++	if (!hw)
++		return -ENOMEM;
++
++	/* Without these, there is no voltage divider for the supply */
++	if (device_property_read_u32(dev, "rda,supply-channel", &hw->channel) ||
++	    device_property_read_u32(dev, "full-ohms", &hw->full_ohms) ||
++	    device_property_read_u32(dev, "output-ohms", &hw->output_ohms))
++		hw->output_ohms = 0;
++
++	hwmon = devm_hwmon_device_register_with_info(dev, "rda8810pl", hw,
++						     &rda_hwmon_in_chip, NULL);
++	if (IS_ERR(hwmon))
++		return PTR_ERR(hwmon);
++
++	ret = rda_hwmon_find_temp(pdev, hw);
++	if (ret == -ENODEV)
++		return 0;
++	if (ret)
++		return ret;
++
++	/* A device of its own, as htop and others look for this name */
++	hwmon = devm_hwmon_device_register_with_info(dev, "cpu_thermal", hw,
++						     &rda_hwmon_temp_chip, NULL);
++	return PTR_ERR_OR_ZERO(hwmon);
++}
++
++static const struct of_device_id rda_hwmon_of_match[] = {
++	{ .compatible = "rda,8810pl-hwmon" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rda_hwmon_of_match);
++
++static struct platform_driver rda_hwmon_driver = {
++	.probe = rda_hwmon_probe,
++	.driver = {
++		.name = "rda8810pl-hwmon",
++		.of_match_table = rda_hwmon_of_match,
++	},
++};
++module_platform_driver(rda_hwmon_driver);
++
++MODULE_DESCRIPTION("RDA8810PL temperature and supply voltages");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/rda-mdsys.h b/include/linux/rda-mdsys.h
+index f8f5528..ae99f47 100644
+--- a/include/linux/rda-mdsys.h
++++ b/include/linux/rda-mdsys.h
+@@ -28,6 +28,8 @@
+ 
+ /* Power module commands */
+ #define RDA_MDSYS_PM_CMD_EN		0x1001	/* {pm_id, 0|1} */
++#define RDA_MDSYS_PM_CMD_BATT_VOLT	0x1004	/* returns mV */
++#define RDA_MDSYS_PM_CMD_ADC_VALUE	0x1006	/* {channel}, returns mV */
+ 
+ /* PM ids (vendor arch/arm/mach-rda/regulator-devices.c) */
+ #define RDA_MDSYS_PM_ID_CAM		1	/* v_cam: pins of the camera port */
