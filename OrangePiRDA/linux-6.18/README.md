@@ -4,19 +4,29 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 
 | Works | Does not work yet |
 |---|---|
-| SD card, including TRIM | Camera, NAND |
-| USB host at 12 Mbit/s (Ethernet, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
+| SD card, including TRIM | [Camera](#camera), NAND |
+| USB host at 12 Mbit/s (Ethernet, USB stick, card reader, webcam and mice tested) | The built-in WiFi as an access point ([the chip cannot do it](#no-wifi-access-point)) |
 | [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
 | WiFi as a client | |
-| [Bluetooth](#bluetooth): speakers, headsets with their microphone, phones | |
+| [Bluetooth](#bluetooth): speakers, headsets with their microphone, files from a phone | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header | |
 | [Sound over I2S](#sound-over-i2s) on the 40-pin header | |
 | LEDs, CPU frequency scaling | |
-| CAN modules with an MCP2515 (driver only tested without a module) | |
 | Swap file with compression in memory (zswap), Docker | |
 | Serial console, restart | |
+
+**Not tried yet**, although the drivers and instructions are here:
+
+- [CAN](#can) with any module: only the driver was loaded
+- A PCM5102A DAC for [sound over I2S](#sound-over-i2s)
+- SPI with a real device: it was tested with a wire from MOSI to MISO
+- The voice of a Bluetooth headset while WiFi is busy, and music from a phone to the board
+- [The board as a USB device](#the-board-as-a-usb-device) of a Linux PC: only Windows 11 was tested
+- The kernel parameter `rda.mode=host` with a USB hub that feeds back 5 V
+- [USB WiFi adapters](#usb-wifi-adapters) other than the four in the table
+- The command `nmcli dev wifi hotspot` with a USB WiFi adapter: the tests set up the same hotspot with `nmcli con add`
 
 The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, and about 1.4 MB/s from WiFi.
 
@@ -314,6 +324,38 @@ The signals of the board are 2.8 V, and it must never get more. A module for 5 V
     candump can0
 
 `/dev/spidev0.0` is gone while the overlay is loaded.
+
+### Camera
+
+There is no driver yet, and no camera was ever connected. What is known about the connector (J14) so far:
+
+**Do not plug an OV2640 module of an ESP32-CAM into it**, although it has 24 contacts too and fits mechanically. With the lens up its contacts are in the reversed order, and with the lens down the metal plate on its cable can short the contacts of the board. Seen from above, with the 40-pin header at the top:
+
+```
+ micro-USB end                              LED end
+ J14 of the i96:       1  2  3 ... 22 23 24
+ OV2640, lens up:     24 23 22 ...  3  2  1
+```
+
+A module fits only if its contact 1 is at the micro-USB end while its contacts face the board. Many cables have 1 and 24 printed on them. For other modules, an extension board for 24-pin cameras (0.5 mm pitch) and a flat cable with the contacts on opposite sides should turn the order around. Check with a multimeter that contact 1 of the camera reaches contact 1 of J14 before you connect anything.
+
+Apart from the direction, contacts 1 to 22 have the same meaning on the board and on an OV2640. Three contacts need care:
+
+| Contact | i96 | OV2640 | What to do |
+|---|---|---|---|
+| 10 | 1.8 V, off after a start | supply of the core, 1.24 to 1.36 V | leave it off |
+| 23 | ground | data output Y1 | disconnect |
+| 24 | 2.8 V | data output Y0 | disconnect |
+
+The OV2640 has its own regulator for the core, so it may run without contact 10, but nobody tried. Otherwise it needs about 1.3 V from outside.
+
+For a driver:
+
+- The camera pins of the processor work while the 1.8 V supply is off. The modem firmware switches that supply, and can only make 1.8 V or 2.8 V of it.
+- The 2.8 V for the camera comes on together with the 2.8 V of the 40-pin header.
+- The sensor is on `/dev/i2c-0`, together with the WiFi chip. An OV2640 has the address 0x30.
+- The manufacturer's driver for the camera port is [`rda_camera_8810.c`](https://github.com/orangepi-xunlong/OrangePiRDA_kernel/tree/master/drivers/media/platform/rda) for Linux 3.10. It uses an interface (`soc_camera`) that Linux 6.18 no longer has.
+- Linux 6.18 has a driver for the OV2640, but none for the GC2035, which the camera in the manual of the board seems to use.
 
 ### Swap
 
