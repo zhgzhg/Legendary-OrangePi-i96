@@ -9,6 +9,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 | [USB WiFi adapters](#usb-wifi-adapters), also as an access point (4 tested) | |
 | The board as a keyboard, mouse, network adapter or serial port of a PC | |
 | WiFi as a client | |
+| [WireGuard](#wireguard) | |
 | [Bluetooth](#bluetooth): speakers, headsets with their microphone, files from a phone | |
 | GPIO on the 40-pin header, with WiringPi, `gpiod` and Python | |
 | SPI and I2C on the 40-pin header | |
@@ -26,6 +27,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 - [The board as a USB device](#the-board-as-a-usb-device) of a Linux PC: only Windows 11 was tested
 - The kernel parameter `rda.mode=host` with a USB hub that feeds back 5 V
 - [USB WiFi adapters](#usb-wifi-adapters) other than the four in the table
+- [WireGuard](#wireguard) with another device: both ends of the tested tunnel were on the board
 - The command `nmcli dev wifi hotspot` with a USB WiFi adapter: the tests set up the same hotspot with `nmcli con add`
 
 The SR9700 is a USB 1.1 chip on a 10 Mbit link: expect about 0.7 MB/s from it, and about 1.4 MB/s from WiFi.
@@ -130,6 +132,23 @@ Devices get an address from the board, and use its other network connection if t
 
 - **`nmcli` waits for up to half a minute, or reports `NetworkManager is not running`**: each time a connection starts, NetworkManager saves its state to the SD card and answers nobody until the card has written it. The tested card sometimes needs more than 10 seconds for this. Wait a moment, then repeat the command.
 - **A sleeping phone misses single packets** with the RTL8812AU: 6 to 8 of 60 pings, sent one at a time. While the phone was awake, 1 of 200 was lost. Programs that use TCP send lost packets again.
+
+### WireGuard
+
+To connect the board to a WireGuard VPN, copy the configuration file from your server or VPN provider to the board, for example as `wg0.conf`. The name of the file becomes the name of the connection and of its network interface, so it can have at most 15 characters before `.conf`.
+
+    sudo nmcli con import type wireguard file wg0.conf      # starts the tunnel too
+    sudo wg show                                            # "latest handshake" appears when the other side has answered
+    sudo nmcli con down wg0                                 # stop it
+    sudo nmcli con up wg0                                   # start it again
+    sudo nmcli con modify wg0 autoconnect no                # do not start it together with the board
+    sudo nmcli con delete wg0                               # remove it
+
+After the import you can delete the file, which contains your private key.
+
+`wg-quick up ./wg0.conf` works too, but not with a `DNS =` line in the file (`resolvconf: command not found`). Delete that line, or use `nmcli`, which sets the DNS server itself.
+
+Tested with a single network and with all traffic through the tunnel (`AllowedIPs = 0.0.0.0/0, ::/0`), with IPv4 and IPv6. The processor is not the limit: with both ends of the tunnel on the board it moved 7 MB/s, much more than the network adapters can.
 
 ### USB
 
