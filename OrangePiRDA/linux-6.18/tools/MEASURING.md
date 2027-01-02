@@ -117,6 +117,13 @@ A slow SD card can make NetworkManager look broken: it waits until its files are
 
 All 61 joined. Not the cause: a wrong password, the phone's random address, damaged code in the chip (9 starts compared word by word), a device that sleeps, and NetworkManager's random address. Worth reading if it happens again: the counters at `0x10A08C` before and after an attempt. If "received" grows, the chip heard the answer and dropped it. If it does not, the phone never answered.
 
+**Restarting only the WiFi chip.** This takes 2 seconds instead of a minute for the whole board, and also clears the chip's memory. Bluetooth is in the same chip and must be off. The 5 V of the USB port dip for a moment, so an Ethernet adapter loses its connection for about 3 seconds:
+
+    cd /sys/bus/platform/drivers/rda-mmc; P=$(ls /sys/bus/i2c/devices/*/wifi_power | head -1)
+    echo 20a60000.mmc > unbind; echo 0 > $P; sleep 1; echo 1 > $P; sleep 0.2; echo 20a60000.mmc > bind
+
+Run it from a script (`nohup`), not over the WiFi that it switches off. Repeated while NetworkManager was running, it showed that the chip did not start in 3 of 14 cases (`resumed on timeout`, `failed to start up chip`), because `wlan0` was visible before the chip was ready. In 8 of the 14, and in all later ones, a second program opened `wlan0` and searched for networks as soon as it appeared. Since the driver shows `wlan0` only after the start of the chip, 35 of 35 such starts worked.
+
 ### USB WiFi adapters
 
 Each adapter was a hotspot at channel 6, the RTL8812AU also at channel 36. A phone next to the board downloaded a file of 20 MB of random data from `python3 -m http.server`. The counters come from `nstat` and `iw dev NAME station dump`. Use a new file name for each download, or the phone takes the file from its cache.

@@ -107,3 +107,5 @@ i96-0063-ARM-dts-rda8810pl-slow-the-CPU-down-when-the-chip-gets-too-hot.patch
 i96-0064-net-rdaw80211-do-not-lose-commands-for-the-chip.patch
 i96-0065-net-rdaw80211-tell-the-chip-when-the-MAC-address-changes.patch
 i96-0066-net-rdaw80211-add-an-access-point.patch
+i96-0067-net-rdaw80211-show-wlan0-only-after-the-chip-has-started.patch
+i96-0068-net-rdaw80211-repair-the-removal-of-the-WiFi-chip.patch

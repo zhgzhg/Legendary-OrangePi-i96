@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Sat, 2 Jan 2027 11:28:36 +0200
+Subject: [PATCH] net: rdaw80211: repair the removal of the WiFi chip
+
+wland_del_if() took the rtnl lock only if nobody had it, and released it if
+anybody had it. When NetworkManager was working on wlan0 in that moment,
+the driver ran without the lock and then took NetworkManager's away:
+"RTNL: assertion failed", a use after free in the multicast code, and a
+removal that waited for ever in wiphy_unregister(). No caller holds the
+lock, so always take it.
+
+A removal during a connection also gave a warning in
+_cfg80211_unregister_wdev(), because the driver reported the end of the
+connection only if the chip confirmed it. A chip that is gone cannot do
+that. Report it always; the driver forgets the connection in any case.
+
+Both only happen when the driver is detached while the board is running.
+---
+ .../net/wireless/rdaw80211/rdawlan/wland_cfg80211.c    |  8 ++++----
+ drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c   | 10 ++++++----
+ 2 files changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+index 4b1e022..cd19c79 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_cfg80211.c
+@@ -1011,11 +1011,11 @@ static void wland_link_down(struct wland_cfg80211_vif *vif)
+ 		memset(&scbval, '\0', sizeof(scbval));
+ 		memcpy(&scbval.ea, &profile->bssid, ETH_ALEN);
+ 		err = wland_disconnect_bss(vif->ifp, &scbval);
+-		if (!err) {
++		if (!err)
+ 			WLAND_ERR("DISASSOC from AP success!\n");
+-			cfg80211_disconnected(vif->wdev.netdev, 0, NULL, 0,
+-				true, GFP_KERNEL);
+-		}
++		/* without an answer from the chip the connection is gone too */
++		cfg80211_disconnected(vif->wdev.netdev, 0, NULL, 0,
++			true, GFP_KERNEL);
+ 
+ 		clear_bit(VIF_STATUS_CONNECTED, &vif->sme_state);
+ 	}
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+index 3c9c5f9..1592665 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+@@ -952,11 +952,13 @@ void wland_del_if(struct wland_private *drvr, s32 bssidx)
+ 				WLAND_DBG(DEFAULT, TRACE,
+ 					"wlan0 interface ops.\n");
+ 
+-				if (!rtnl_is_locked())
+-					rtnl_lock();
++				/*
++				 * No caller holds the lock. rtnl_is_locked()
++				 * is also true when somebody else has it.
++				 */
++				rtnl_lock();
+ 				netdev_stop(ifp->ndev);
+-				if (rtnl_is_locked())
+-					rtnl_unlock();
++				rtnl_unlock();
+ 			}
+ 		} else {
+ 			WLAND_DBG(DEFAULT, TRACE, "stop netdev:%p.\n",

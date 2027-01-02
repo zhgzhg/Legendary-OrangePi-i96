@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Sat, 2 Jan 2027 11:23:07 +0200
+Subject: [PATCH] net: rdaw80211: show wlan0 only after the chip has started
+
+The driver registered the network interface first and wrote the patches into
+the chip afterwards. Programs open a new interface at once. When that
+happened while the patches were being written, commands and patches
+disturbed each other: the chip did not answer ("resumed on timeout"), the
+start failed ("failed to start up chip") and wlan0 disappeared until the
+next start of the board.
+
+A normal start of the board did not show this, because the driver is ready
+long before NetworkManager runs. It happened in 3 of 14 starts of the chip
+while NetworkManager was running.
+
+Start the chip first and register the interface afterwards. When the chip
+does not start there is nothing to unregister any more. Prepare the work
+for the multicast list before registering too, since opening the interface
+uses it. And do not use the interface after netdev_attach() has failed and
+freed it.
+---
+ .../wireless/rdaw80211/rdawlan/wland_bus.c    | 59 ++++++++-----------
+ .../wireless/rdaw80211/rdawlan/wland_linux.c  |  5 +-
+ 2 files changed, 27 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c
+index 2d1d213..7baa65c 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_bus.c
+@@ -234,9 +234,23 @@ int wland_bus_start(struct device *dev)
+ 	}
+ #endif /* WLAND_CFG80211_SUPPORT */
+ 
++	/*
++	 * Start the chip first and show the interface to the system afterwards.
++	 * Programs open a new interface at once: NetworkManager did while the
++	 * patches were still being written into the chip, its commands and the
++	 * patches disturbed each other, and the chip did not start at all.
++	 */
++	ret = wland_start_chip(ifp, device_role);
++	if (ret < 0) {
++		WLAND_ERR("failed to start up chip\n");
++		goto out;
++	}
++
+ 	ret = netdev_attach(ifp);
+ 	if (ret < 0) {
+ 		WLAND_ERR("netdev attach,failed:%d\n", ret);
++		/* netdev_attach() has freed the netdev, and ifp with it */
++		ifp = NULL;
+ 		goto out;
+ 	}
+ 
+@@ -246,45 +260,20 @@ int wland_bus_start(struct device *dev)
+ 			WLAND_ERR("p2p attach failed: %d.\n", ret);
+ 			drvr->p2p_enable = false;
+ 			ret = -EBADE;
+-			goto netdev_p2p_attach_fail;
++			/*
++			 * ifp lives in the netdev's private area, and
++			 * unregistering the netdev frees it (priv_destructor =
++			 * free_netdev): drop the fws interface first, and do
++			 * not touch ifp afterwards.
++			 */
++			wland_fws_del_interface(ifp);
++			unregister_netdev(ifp->ndev);
++			drvr->iflist[0] = NULL;
++			ifp = NULL;
+ 		}
+ 	}
+ #endif /* WLAND_P2P_SUPPORT */
+ 
+-	ret = wland_start_chip(ifp, device_role);
+-	if (ret < 0) {
+-		WLAND_ERR("failed to start up chip\n");
+-		goto start_chip_fail;
+-	}
+-
+-
+-
+-start_chip_fail:
+-
+-#ifdef WLAND_P2P_SUPPORT
+-	if (ret<0 && p2p_ifp && p2p_ifp->ndev) {
+-		WLAND_ERR("free_netdev p2p_ifp->ndev\n");
+-		unregister_netdev(p2p_ifp->ndev);
+-		drvr->iflist[1] = NULL;
+-	}
+-netdev_p2p_attach_fail:
+-#endif /* WLAND_P2P_SUPPORT */
+-
+-	if (ret<0 && ifp && ifp->ndev) {
+-		/*
+-		 * ifp lives in the netdev's private area, and unregistering the
+-		 * netdev frees it (priv_destructor = free_netdev): drop the fws
+-		 * interface first, and do not touch ifp afterwards. It used to be
+-		 * passed to wland_fws_del_interface() below, after the free.
+-		 */
+-		if (drvr->fws)
+-			wland_fws_del_interface(ifp);
+-		WLAND_ERR("unregister netdev.\n");
+-		unregister_netdev(ifp->ndev);
+-		drvr->iflist[0] = NULL;
+-		ifp = NULL;
+-	}
+-
+ out:
+ 	if (ret < 0) {
+ 		bus_if->state = WLAND_BUS_DOWN;
+diff --git a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+index 585cd25..3c9c5f9 100644
+--- a/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
++++ b/drivers/net/wireless/rdaw80211/rdawlan/wland_linux.c
+@@ -720,6 +720,9 @@ int netdev_attach(struct wland_if *ifp)
+ 	WLAND_DBG(DEFAULT, TRACE, "Enter,(%s:idx:%d,ifidx:0x%x)\n", ndev->name,
+ 		ifp->bssidx, ifp->ifidx);
+ 
++	/* opening the interface uses it, and that can happen at once */
++	INIT_WORK(&ifp->multicast_work, _wland_set_multicast_list);
++
+ 	err = register_netdev(ndev);
+ 	if (err != 0) {
+ 		WLAND_ERR("couldn't register the net device\n");
+@@ -730,8 +733,6 @@ int netdev_attach(struct wland_if *ifp)
+ 		"%s: Rdamicro Host Driver(mac:%pM,ndevmtu:0x%x)\n", ndev->name,
+ 		ndev->dev_addr, ndev->mtu);
+ 
+-	INIT_WORK(&ifp->multicast_work, _wland_set_multicast_list);
+-
+ 	ndev->priv_destructor = free_netdev;
+ 	return 0;
+ 
