@@ -110,6 +110,13 @@ As a client, a correction by the manufacturer changes both registers with the si
 
 A slow SD card can make NetworkManager look broken: it waits until its files are written, and that took up to 24 seconds while the system log kept the card busy. The image therefore keeps the logs in RAM and [copies them to the card](../README.md#system-log) once a day and at shutdown. It moves the files of the systemd log. A copy of all logs took 1.4 to 3 seconds. systemd's own way, `journalctl --flush`, took 25 seconds for 3500 lines, because it writes each line anew.
 
+**An open fault.** In one start of the board, a phone was refused five times although its password was right. It joined, the board sent the first message of the WPA2 handshake four times, and no answer reached Linux. All later starts worked. To find it again, a USB WiFi adapter was moved into its own network namespace (`iw phy PHY set netns name cl`) and joined the board's access point with `wpa_supplicant`:
+
+- after 14 restarts of the board, in 7 of them without NetworkManager's saved state, as on a new card
+- after 47 restarts of only the WiFi chip, which also clear its memory, with Bluetooth and CPU load at random
+
+All 61 joined. Not the cause: a wrong password, the phone's random address, damaged code in the chip (9 starts compared word by word), a device that sleeps, and NetworkManager's random address. Worth reading if it happens again: the counters at `0x10A08C` before and after an attempt. If "received" grows, the chip heard the answer and dropped it. If it does not, the phone never answered.
+
 ### USB WiFi adapters
 
 Each adapter was a hotspot at channel 6, the RTL8812AU also at channel 36. A phone next to the board downloaded a file of 20 MB of random data from `python3 -m http.server`. The counters come from `nstat` and `iw dev NAME station dump`. Use a new file name for each download, or the phone takes the file from its cache.

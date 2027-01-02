@@ -1,0 +1,12 @@
+# The WiFi access point for the initial setup. It starts only while no WiFi
+# network is saved. To switch it off: sudo systemctl disable --now i96-initial-setup-ap
+
+# Its name. The default is i96-setup- and the end of the board's MAC address.
+#SSID=i96-setup
+
+# Its password, 8 to 63 characters
+#PASSWORD=orangepi
+
+# It stops after this time without a connected device, until the next start of
+# the board. 0 means never.
+#MINUTES=30

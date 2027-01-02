@@ -92,7 +92,7 @@ echo 'root:orangepi' | chpasswd
 echo 'orangepi:orangepi' | chpasswd
 # Only Debian's own kernels accept the signature of the other file
 update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
-systemctl enable grow-rootfs.service ssh-hostkeys.service swapfile.service i96-overlays.service i96-log-in-ram.service
+systemctl enable grow-rootfs.service ssh-hostkeys.service swapfile.service i96-overlays.service i96-log-in-ram.service i96-initial-setup-ap.service
 SETUP
 chroot "$ROOT" /bin/bash /tmp/setup
 rm -f "$ROOT/usr/sbin/policy-rc.d" "$ROOT/etc/dpkg/dpkg.cfg.d/build"

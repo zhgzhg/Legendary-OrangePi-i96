@@ -25,7 +25,7 @@ A newer system than the 3.10 kernel and Debian 11 of the releases. Work in progr
 - A PCM5102A DAC for [sound over I2S](#sound-over-i2s)
 - SPI with a real device: it was tested with a wire from MOSI to MISO
 - The voice of a Bluetooth headset while WiFi is busy, and music from a phone to the board
-- The built-in WiFi as an [access point](#wifi-access-point) without a password (only an earlier version of the driver was tested that way), for more than three devices at once, for a long time, or together with Bluetooth
+- The built-in WiFi as an [access point](#wifi-access-point) for more than three devices at once, for a long time, or together with Bluetooth
 - [The board as a USB device](#the-board-as-a-usb-device) of a Linux PC: only Windows 11 was tested
 - The kernel parameter `rda.mode=host` with a USB hub that feeds back 5 V
 - [USB WiFi adapters](#usb-wifi-adapters) other than the four in the table
@@ -57,13 +57,40 @@ On Debian or Ubuntu, as a normal user and then as root:
 
 ## Using the image
 
-The first start takes a little longer: it grows the root filesystem to the size of the card and creates new SSH keys. Log in as `root` / `orangepi` or `orangepi` / `orangepi` and **change both passwords**, SSH accepts them.
+The first start takes a little longer: it grows the root filesystem to the size of the card and creates new SSH keys. Then there are two ways in:
 
-    sudo nmtui                                              # WiFi
+- **With a phone, over WiFi:** the board opens a network for the [initial setup](#initial-setup-with-a-phone), which asks for your WiFi and a new password.
+- **With an Ethernet adapter or the serial console:** log in as `root` / `orangepi` or `orangepi` / `orangepi` and **change both passwords**, SSH accepts them.
+
+In your network the board is also called `orangepii96.local`.
+
+    sudo systemctl stop i96-initial-setup-ap; sudo nmtui    # WiFi
     sudo dpkg-reconfigure tzdata                            # time zone
     echo heartbeat | sudo tee /sys/class/leds/green:led2/trigger
 
 The LEDs are `green:led2`, `green:led3` and `green:led5`, as printed on the board. `cat .../trigger` lists what they can show.
+
+### Initial setup with a phone
+
+While no WiFi network is saved, the built-in WiFi is an access point with one web page:
+
+1. Connect the phone to `i96-setup-XXXX` with the password `orangepi`. `XXXX` is the end of the board's MAC address.
+2. The phone offers to sign in to the network and shows the page. If it does not, open `http://10.96.0.1`.
+3. Choose your WiFi network, enter its password, and choose a new password for the board. It replaces the default password of `root` and `orangepi`. The new password is valid immediately, even if the board then cannot join your network.
+4. The board joins your WiFi, and `i96-setup-XXXX` disappears. Connect to the same WiFi and log in with `ssh orangepi@orangepii96.local`. If joining fails, `i96-setup-XXXX` comes back after a minute or two, and the page says why.
+
+Things to know:
+
+- If nobody connects for 30 minutes, the network stops until the next start of the board. It does not start any more once a WiFi network is saved.
+- A phone on this network reaches only the page: no SSH, and no other network of the board.
+- Everybody can read the password `orangepi` here. Somebody nearby who records the radio traffic during the setup can find out the WiFi password that you enter. To avoid that, use the Ethernet adapter or the serial console, or choose another password for the setup network before the first start, in `/etc/default/i96-initial-setup-ap` on the SD card. The name and the time limit are there too.
+- The board can join networks with WPA2 or without a password from this page. For a network with a user name use `nmtui`. The built-in WiFi cannot do WPA3.
+- While the access point is on, `nmtui` finds no networks. The message at the login tells you that too.
+- **Open fault, seen once:** in one start of the board, a phone could not connect. It said five times that the password was wrong, although it was right. Restarting the board helped. The cause is not known, and it did not happen again in 14 restarts of the board and 47 restarts of the WiFi chip with a test device. If it happens to you, restart the board.
+
+If you do not want it, for example because you never use the board's WiFi, switch it off for good:
+
+    sudo systemctl disable --now i96-initial-setup-ap
 
 ### Bluetooth
 

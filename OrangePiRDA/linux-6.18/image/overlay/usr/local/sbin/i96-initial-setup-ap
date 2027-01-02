@@ -1,0 +1,407 @@
+#!/usr/bin/python3
+"""Set the board up with a phone: a WiFi network with one web page.
+
+The built-in WiFi becomes an access point while no WiFi network is saved. Its
+page asks for your WiFi network and a new password for the board, which is
+valid immediately. Then the board joins your network, and the access point is gone. If
+joining fails, it comes back and the page says why.
+
+Devices on this network reach only the page, not SSH or other networks.
+Settings: /etc/default/i96-initial-setup-ap
+
+  (no option)  what i96-initial-setup-ap.service runs
+  --force      start also when a WiFi network is saved
+  --cleanup    remove everything that a stopped run left behind
+"""
+import ctypes, hmac, html, json, os, re, socketserver, string, subprocess, sys
+import threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+ADDRESS = "10.96.0.1"
+NAME = "i96-initial-setup-ap"   # of the connection and the firewall table
+DRIVER = "wlandfmac_sdio"       # the built-in WiFi, not a USB adapter
+ACCOUNTS = ("root", "orangepi")
+DEFAULT_PASSWORD = "orangepi"
+DNS = Path("/etc/NetworkManager/dnsmasq-shared.d/i96-initial-setup-ap.conf")
+MOTD = Path("/run/motd.d/i96-initial-setup-ap")
+PRINTABLE = set(string.printable) - set("\t\n\r\v\f")
+
+FIREWALL = """
+table inet %(name)s {
+	chain input {
+		type filter hook input priority -10;
+		iifname != "%(dev)s" accept
+		udp dport { 53, 67 } accept
+		tcp dport { 53, 80 } accept
+		icmp type echo-request accept
+		meta l4proto tcp reject with tcp reset
+		reject
+	}
+	chain forward {
+		type filter hook forward priority -10;
+		iifname "%(dev)s" reject
+		oifname "%(dev)s" reject
+	}
+}
+"""
+
+PAGE = """<!DOCTYPE html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Orange Pi i96</title>
+<style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui,sans-serif;max-width:28em;margin:auto;padding:1em}
+label{display:block;margin-top:1em}input,select,button{font:inherit;width:100%%;box-sizing:border-box;padding:.5em;margin-top:.2em}
+button{margin-top:1.5em}small{opacity:.75}.error{border:2px solid #d33;padding:.6em}code{word-break:break-all}</style>
+<h1>Orange Pi i96</h1>%s</html>"""
+
+FORM = """%(error)s<form method=post autocomplete=off>
+<label>WiFi network<select name=net id=net>%(nets)s<option value="">Another network ...</select></label>
+<label id=other>Name of the network<input name=name maxlength=32 autocapitalize=none autocorrect=off></label>
+<label>Password of the WiFi network<input type=password name=psk maxlength=64 autocapitalize=none>
+<small>Empty for a network without a password</small></label>
+%(board)s
+<label><input type=checkbox id=show style="width:auto"> Show the passwords</label>
+<button>Connect the board</button></form>
+<p><small>Networks that only offer WPA3 or need a user name are not in the list, the board cannot join them from here.</small>
+<script>let n=document.getElementById('net'),f=()=>document.getElementById('other').hidden=n.value!='';n.onchange=f;f();
+document.getElementById('show').onchange=e=>document.querySelectorAll('[name=psk],[name^=board]').forEach(i=>i.type=e.target.checked?'text':'password')</script>"""
+
+NEW_PASSWORD = """<label>New password for the board<input type=password name=board1 maxlength=64 autocapitalize=none>
+<small>For logging in as %s, at least 8 characters. It replaces the default password, which everybody knows. The password of this setup network stays the same.</small></label>
+<label>The same again<input type=password name=board2 maxlength=64 autocapitalize=none></label>"""
+
+OLD_PASSWORD = """<label>Password of the board<input type=password name=board maxlength=64 autocapitalize=none>
+<small>The one of root or orangepi, because it is not the default password any more</small></label>"""
+
+DONE = """<p>The board now joins <b>%(net)s</b>, and this WiFi network disappears.%(board)s
+<p><b>If it worked</b>, connect to the same network as the board and log in:<p><code>ssh orangepi@%(host)s.local</code>
+<p><b>If it did not work</b>, this WiFi network comes back after about a minute. Connect to it again, and this page says why."""
+
+
+def run(*cmd, text=None, timeout=100):
+    try:
+        return subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def find_device():
+    """The name of the built-in WiFi, as soon as NetworkManager can use it."""
+    for _ in range(60):
+        for d in Path("/sys/class/net").iterdir():
+            if (d / "device/driver").resolve().name == DRIVER:
+                state = run("nmcli", "-g", "GENERAL.STATE", "dev", "show", d.name).stdout
+                if int((re.match(r"\d+", state) or ["0"])[0]) >= 30:
+                    return d.name
+        time.sleep(1)
+    sys.exit("the built-in WiFi is missing or switched off")
+
+
+def mac_address(dev):
+    """The real one. NetworkManager uses random ones while it searches for networks."""
+    link = json.loads(run("ip", "-j", "link", "show", dev).stdout)[0]
+    return link.get("permaddr", link["address"])
+
+
+def wifi_is_saved():
+    for line in run("nmcli", "-t", "-f", "UUID,TYPE", "con", "show").stdout.splitlines():
+        con, kind = line.split(":")
+        if kind == "802-11-wireless" and \
+           run("nmcli", "-g", "802-11-wireless.mode", "con", "show", con).stdout.strip() != "ap":
+            return True
+    return False
+
+
+def scan(dev):
+    """The networks in reach as {name: signal}, and the emptiest of the channels 1, 6, 11."""
+    nets, load = {}, {1: 0, 6: 0, 11: 0}
+    out = run("nmcli", "-t", "-f", "SSID-HEX,SIGNAL,CHAN,SECURITY", "dev", "wifi", "list",
+              "ifname", dev, "--rescan", "yes").stdout
+    for line in out.splitlines():
+        ssid, signal, chan, security = line.split(":", 3)
+        for c in load:
+            if abs(c - int(chan)) < 5:
+                load[c] += int(signal)
+        name = bytes.fromhex(ssid)
+        if name.strip(b"\0") and "802.1X" not in security and security not in ("WPA3", "WEP"):
+            nets[name] = max(int(signal), nets.get(name, 0))
+    return nets, min(load, key=load.get)
+
+
+class Passwords:
+    """Checks and sets the passwords of the accounts."""
+    libcrypt = ctypes.CDLL("libcrypt.so.1")
+    libcrypt.crypt.restype = ctypes.c_char_p
+    default = None, []
+
+    @classmethod
+    def accounts(cls, password):
+        """The accounts that have this password."""
+        found = []
+        for line in Path("/etc/shadow").read_text().splitlines():
+            user, saved = line.split(":")[:2]
+            if user in ACCOUNTS and saved[:1] == "$":
+                new = cls.libcrypt.crypt(password.encode(), saved.encode()) or b"*"
+                if hmac.compare_digest(new, saved.encode()):
+                    found.append(user)
+        return found
+
+    @classmethod
+    def default_accounts(cls):
+        """The accounts that still have the default password. Checking takes a second for each."""
+        changed = os.stat("/etc/shadow").st_mtime_ns
+        if cls.default[0] != changed:
+            cls.default = changed, cls.accounts(DEFAULT_PASSWORD)
+        return cls.default[1]
+
+    @staticmethod
+    def set(users, password):
+        return run("chpasswd", text="".join(f"{u}:{password}\n" for u in users)).returncode == 0
+
+
+class Wish:
+    """What the form asks for. Raises ValueError with a text for the page."""
+
+    def __init__(self, form, default_users):
+        def get(key):
+            return form.get(key, [""])[0]
+        net, self.psk = get("net"), get("psk")
+        self.hidden = not net
+        try:
+            self.ssid = bytes.fromhex(net) if net else get("name").encode()
+        except ValueError:
+            self.ssid = b""
+        if not 1 <= len(self.ssid) <= 32:
+            raise ValueError("Please choose a WiFi network, or type its name.")
+        if self.psk and not (8 <= len(self.psk) <= 63 and set(self.psk) <= PRINTABLE
+                             or re.fullmatch("[0-9a-fA-F]{64}", self.psk)):
+            raise ValueError("The password of a WiFi network has 8 to 63 characters, without accents.")
+        self.users, self.password = default_users, get("board1")
+        if default_users:
+            if self.password != get("board2"):
+                raise ValueError("The two new passwords for the board are not the same.")
+            if len(self.password) < 8 or not set(self.password) <= PRINTABLE:
+                raise ValueError("The new password for the board needs at least 8 characters, without accents.")
+            if self.password == DEFAULT_PASSWORD:
+                raise ValueError("The new password for the board must not be the default password.")
+        elif not Passwords.accounts(get("board")):
+            time.sleep(3)
+            raise ValueError("The password of the board is wrong.")
+
+    @property
+    def name(self):
+        return self.ssid.decode(errors="replace")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, nets, error):
+        self.nets, self.error, self.wish = nets, error, None
+        self.ready, self.lock = threading.Event(), threading.Lock()
+        super().__init__((ADDRESS, 80), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def server_bind(self):
+        # Not HTTPServer's, which asks a DNS server for the name of the address
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = ADDRESS, 80
+
+    def handle_error(self, request, client_address):
+        # A phone may hang up at any time
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 20
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, body):
+        data = (PAGE % body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def form(self, error):
+        users = Passwords.default_accounts()
+        nets = sorted(self.server.nets.items(), key=lambda n: -n[1])
+        self.reply(FORM % {
+            "error": f"<p class=error>{html.escape(error)}" if error else "",
+            "nets": "".join(f"<option value={n.hex()}>{html.escape(n.decode(errors='replace'))} ({s} %)"
+                            for n, s in nets),
+            "board": NEW_PASSWORD % " and ".join(users) if users else OLD_PASSWORD})
+
+    def do_GET(self):
+        if self.path != "/" or self.headers.get("Host") != ADDRESS:
+            # Phones ask for a page on the internet, and show ours if they get another one
+            self.send_response(302)
+            self.send_header("Location", f"http://{ADDRESS}/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        with self.server.lock:
+            self.form(self.server.error)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Host") != ADDRESS or not 0 < length <= 4096:
+            self.send_error(400)
+            return
+        form = parse_qs(self.rfile.read(length).decode(errors="replace"))
+        with self.server.lock:
+            if self.server.ready.is_set():
+                return
+            try:
+                wish = Wish(form, Passwords.default_accounts())
+            except ValueError as e:
+                self.form(str(e))
+                return
+            self.reply(DONE % {
+                "net": html.escape(wish.name), "host": html.escape(os.uname().nodename),
+                "board": " The board has its new password now, even if it cannot join." if wish.users else ""})
+            self.server.wish = wish
+            self.server.ready.set()
+
+
+def cleanup():
+    run("nmcli", "con", "delete", NAME, timeout=20)
+    run("nft", "delete", "table", "inet", NAME)
+    DNS.unlink(missing_ok=True)
+    MOTD.unlink(missing_ok=True)
+
+
+def start(dev, ssid, password, channel):
+    cleanup()
+    r = run("nft", "-f", "-", text=FIREWALL % {"name": NAME, "dev": dev})
+    if r.returncode:
+        sys.exit("no access point without its firewall: " + r.stderr)
+    DNS.write_text(f"address=/#/{ADDRESS}\n")
+    r = run("nmcli", "con", "add", "save", "no", "type", "wifi", "ifname", dev, "con-name", NAME,
+            "autoconnect", "no", "ssid", ssid, "mode", "ap", "wifi.band", "bg", "wifi.channel", str(channel),
+            "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.proto", "rsn", "wifi-sec.pairwise", "ccmp",
+            "wifi-sec.group", "ccmp", "wifi-sec.pmf", "disable", "wifi-sec.psk", password,
+            "ipv4.method", "shared", "ipv4.addresses", ADDRESS + "/24", "ipv6.method", "disabled")
+    for _ in range(3):
+        if r.returncode == 0:
+            r = run("nmcli", "-w", "90", "con", "up", NAME)
+            if r.returncode == 0:
+                break
+            time.sleep(2)
+    else:
+        sys.exit("the access point does not start: " + r.stderr)
+    MOTD.parent.mkdir(exist_ok=True)
+    MOTD.write_text(f"The WiFi setup network {ssid} is on, so nmtui finds no WiFi networks.\n"
+                    "To stop it: sudo systemctl stop i96-initial-setup-ap\n\n")
+    log(f"the setup network {ssid} is on, channel {channel}")
+
+
+def wait(dev, server, minutes):
+    """Until somebody sends the form. False if nobody came or NetworkManager took the device."""
+    last = time.monotonic()
+    while not server.ready.wait(10):
+        if "type AP" not in run("iw", "dev", dev, "info").stdout:
+            log("the WiFi is used for something else now")
+            return False
+        if "Station" in run("iw", "dev", dev, "station", "dump").stdout:
+            last = time.monotonic()
+        elif minutes and time.monotonic() - last > minutes * 60:
+            log(f"nobody came for {minutes} minutes")
+            return False
+    time.sleep(2)       # the answer must reach the phone
+    return True
+
+
+class JoinError(Exception):
+    """What went wrong, for the page."""
+
+
+def join(dev, wish):
+    """Join the network and return its connection, which is gone after a restart. Raises JoinError."""
+    def quote(s):
+        s = s.replace("\\", "\\\\")
+        return "\\s" + s[1:] if s[:1] == " " else s
+    con = str(uuid.uuid4())
+    label = "".join(c for c in wish.name if c.isprintable()) or "WiFi"
+    text = f"[connection]\nid={quote(label)}\nuuid={con}\ntype=wifi\n\n" \
+           f"[wifi]\nmode=infrastructure\nssid={''.join(f'{b};' for b in wish.ssid)}\n" \
+           f"hidden={str(wish.hidden).lower()}\n\n"
+    if wish.psk:
+        text += f"[wifi-security]\nkey-mgmt=wpa-psk\npsk={quote(wish.psk)}\n\n"
+    text += "[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n"
+    path = f"/run/NetworkManager/system-connections/{con}.nmconnection"
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
+    run("nmcli", "con", "load", path)
+    for _ in range(2):
+        run("nmcli", "dev", "wifi", "list", "ifname", dev, "--rescan", "yes")
+        r = run("nmcli", "-w", "60", "con", "up", con, "ifname", dev)
+        if r.returncode == 0:
+            return con
+        if "ecrets were required" in r.stderr:
+            break
+        time.sleep(2)
+    log("joining the WiFi network failed: " + r.stderr.strip())
+    run("nmcli", "con", "delete", con)
+    Path(path).unlink(missing_ok=True)
+    if "ecrets were required" in r.stderr:
+        why = "The password of the WiFi network is wrong."
+    elif "could not be found" in r.stderr:
+        why = "The board did not find the network."
+    else:
+        why = "The signal may be too weak, or the password wrong."
+    raise JoinError(f"The board could not join {wish.name}. {why}")
+
+
+def main():
+    if "--cleanup" in sys.argv:
+        return cleanup()
+    dev = find_device()
+    if "--force" not in sys.argv and wifi_is_saved():
+        return log("a WiFi network is saved, so there is nothing to set up")
+    ssid = os.environ.get("SSID") or "i96-setup-" + mac_address(dev).replace(":", "")[-4:].upper()
+    password = os.environ.get("PASSWORD") or "orangepi"
+    minutes = int(os.environ.get("MINUTES") or 30)
+    error = ""
+    Passwords.default_accounts()
+    while True:
+        nets, channel = scan(dev)
+        start(dev, ssid, password, channel)
+        server = Server(nets, error)
+        wanted = wait(dev, server, minutes)
+        server.shutdown()
+        server.server_close()
+        cleanup()
+        if not wanted:
+            return
+        wish = server.wish
+        if wish.users:
+            if not Passwords.set(wish.users, wish.password):
+                log("the password of the board could not be changed")
+                error = "The new password of the board could not be saved, so the board did not join the network."
+                continue
+            log("the board has a new password")
+        try:
+            con = join(dev, wish)
+            break
+        except JoinError as e:
+            error = str(e)
+            if wish.users:
+                error += " The board already has its new password. Please type that one below."
+    # Any change without --temporary saves it on the SD card
+    if run("nmcli", "con", "modify", con, "con.autoconnect", "yes").returncode:
+        sys.exit("the WiFi network could not be saved")
+    log("the board joined the WiFi network, the initial setup is done")
+
+
+if __name__ == "__main__":
+    main()
