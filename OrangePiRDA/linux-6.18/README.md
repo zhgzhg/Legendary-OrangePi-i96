@@ -509,6 +509,26 @@ The first start creates `/swapfile` with a quarter of the free space, 512 MB at 
 
 [The measurements](tools/MEASURING.md#swap) show why these settings were chosen.
 
+### System log
+
+The logs stay in RAM while the board runs, because writing them all the time to a slow SD card holds up other programs. This works as in [Armbian](https://github.com/armbian/build/blob/main/packages/bsp/common/usr/lib/armbian/armbian-ramlog): `/var/log` is a compressed disk in RAM of at most 32 MB, the systemd log is in RAM too (16 MB at most), and the copy on the card is in `/var/log.hdd`. The service `i96-log-in-ram` loads the old logs at the start, and copies the logs to the card
+
+- at a restart or shutdown,
+- once a day, together with `logrotate`, which puts old logs aside on the card only,
+- when `/var/log` is 75 % full. It then empties the logs in RAM.
+
+`journalctl` reads both places, so it also shows earlier starts, for example `journalctl -b -1`. On the card the systemd log uses at most 100 MB. `/var/log.hdd/i96-log-in-ram.log` shows when the logs were copied, and what went wrong.
+
+If you pull the power plug, the logs since the last copy are lost. To copy them at once:
+
+    sudo i96-log-in-ram write
+
+To find out why a board freezes, let it write all logs to the SD card at once. `enable` instead of `disable` brings the RAM back:
+
+    sudo systemctl disable --now i96-log-in-ram
+
+The sizes are in `/etc/default/i96-log-in-ram`.
+
 ### Docker
 
     sudo apt install --no-install-recommends docker.io docker-cli iptables

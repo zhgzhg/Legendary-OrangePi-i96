@@ -108,7 +108,7 @@ As a client, a correction by the manufacturer changes both registers with the si
 | -51 to -55 dBm | 10.2 Mbit/s | 9.2 Mbit/s |
 | -56 to -60 dBm (3 readings) | 8.5 Mbit/s | 9.8 Mbit/s |
 
-A slow SD card can make NetworkManager look broken: it waits until its files are written, and that took up to 24 seconds while the system log kept the card busy. For tests, keep the log in RAM (`Storage=volatile` in `journald.conf`).
+A slow SD card can make NetworkManager look broken: it waits until its files are written, and that took up to 24 seconds while the system log kept the card busy. The image therefore keeps the logs in RAM and [copies them to the card](../README.md#system-log) once a day and at shutdown. It moves the files of the systemd log. A copy of all logs took 1.4 to 3 seconds. systemd's own way, `journalctl --flush`, took 25 seconds for 3500 lines, because it writes each line anew.
 
 ### USB WiFi adapters
 
@@ -337,7 +337,7 @@ Nearly every write takes 50 or 100 ms longer than its data needs. The pause come
 ## What led to wrong results
 
 - **One measurement per setting.** WiFi's speed changes by a factor of two from one moment to the next. Switch between the settings several times (A, B, A, B) and compare the averages.
-- **A silent serial console.** It looked as if the board had frozen under load, but its log (`journalctl -b -1` after the restart) showed that every test had run to the end. Look there before you search for a crash, and press the serial wires firmly into place.
+- **A silent serial console.** It looked as if the board had frozen under load, but its log (`journalctl -b -1` after the restart) showed that every test had run to the end. That only works after a loss of power if the log is [written to the SD card all the time](../README.md#system-log). Look there before you search for a crash, and press the serial wires firmly into place.
 - **A phone as the other side.** It shares its own radio between WiFi and Bluetooth, and added pauses of 70 ms to every result. A speaker does not.
 - **A distant server.** Over one WiFi network, a server on another continent sent less than 10 kB/s even without Bluetooth. Check each server without Bluetooth first.
 - **Downloads of a few seconds.** Much of that time is the slow start of the connection. Read the interface's counters over a longer time instead, as `radio_watch.py` does.

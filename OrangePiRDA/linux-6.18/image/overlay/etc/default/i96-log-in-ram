@@ -1,0 +1,10 @@
+# The logs in RAM, see i96-log-in-ram.service. A change counts from the next
+# start of the board. To write all logs to the SD card at once again:
+# sudo systemctl disable --now i96-log-in-ram
+ENABLED=true
+
+# The most that /var/log may use. It is compressed in RAM.
+SIZE=32M
+
+# The most that the systemd log may use on the SD card
+JOURNAL_ON_CARD=100M

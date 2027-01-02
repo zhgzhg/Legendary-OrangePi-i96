@@ -1,0 +1,21 @@
+[Unit]
+Description=Keep the logs in RAM and copy them to the SD card at shutdown
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=systemd-journal-flush.service systemd-tmpfiles-setup.service rsyslog.service
+# In this order it stops after nearly all others, so their last words are saved
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/var/log /var/log.hdd
+IgnoreOnIsolate=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/i96-log-in-ram start
+ExecReload=/usr/local/sbin/i96-log-in-ram write
+ExecStop=/usr/local/sbin/i96-log-in-ram stop
+TimeoutSec=90s
+
+[Install]
+WantedBy=sysinit.target

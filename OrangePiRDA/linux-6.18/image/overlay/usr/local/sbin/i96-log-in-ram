@@ -1,0 +1,201 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# This file is licensed under the terms of the GNU General Public
+# License version 2. This program is licensed "as is" without any
+# warranty of any kind, whether express or implied.
+#
+# Keeps /var/log in RAM and copies it to the SD card: at a restart or shutdown,
+# once a day, and when it is 75 % full. The copy on the card is /var/log.hdd.
+#
+# Made from armbian-ramlog, armbian-truncate-logs and armbian-zram-config of
+# https://github.com/armbian/build. Changed for the i96: the files of the
+# systemd log are moved instead of written anew with "journalctl --flush",
+# which took 25 seconds for 3500 lines on this board, and logrotate sees the
+# card's copy through a mount, so its configuration stays as it is.
+#
+#   start, stop     what i96-log-in-ram.service runs
+#   write           copy the logs to the card now
+#   postrotate      after logrotate, which works on the card's copy
+#   check           every 15 minutes: make room when /var/log is 75 % full
+
+ENABLED=true
+SIZE=32M
+JOURNAL_ON_CARD=100M
+[ -f /etc/default/i96-log-in-ram ] && . /etc/default/i96-log-in-ram
+
+RAM_LOG=/var/log
+HDD_LOG=/var/log.hdd
+ACTIVE=/run/i96-log-in-ram		# a link to $HDD_LOG while /var/log is in RAM
+WRITTEN=/run/i96-log-in-ram.written	# the time of the last copy
+REPORT=$HDD_LOG/i96-log-in-ram.log
+THRESHOLD=75				# %
+JOURNAL_SMALL=20M			# left of the systemd log on the card after that, more than is in RAM
+
+# The report is on the card too, or nobody would see what went wrong at a shutdown
+report() {
+	echo "$*"
+	echo "$(date '+%F %T') $*" 2> /dev/null >> $REPORT
+}
+
+# A compressed disk in RAM, if the kernel has zram. Prints its name.
+zram_disk() {
+	local dev
+	modprobe -q zram
+	dev=$(zramctl --find --size "$SIZE" 2> /dev/null) || return 1
+	if ! mkfs.ext4 -q -O ^has_journal -L i96-log "$dev" > /dev/null 2>&1; then
+		zramctl --reset "$dev"
+		return 1
+	fi
+	echo "$dev"
+}
+
+# Some services do not start without their directory, and after a loss of power
+# it can be missing on the card
+recreate_logs() {
+	local p
+	for p in apache2 nginx lighttpd samba unattended-upgrades; do
+		[ -e /var/lib/dpkg/info/$p.list ] && mkdir -p $RAM_LOG/$p
+	done
+	[ -e /var/lib/dpkg/info/cron-apt.list ] && mkdir -p $RAM_LOG/cron-apt && touch $RAM_LOG/cron-apt/log
+	[ -e /var/lib/dpkg/info/proftpd-basic.list ] && mkdir -p $RAM_LOG/proftpd && touch $RAM_LOG/proftpd/controls.log
+}
+
+copy_journal_file() { # FILE DIRECTORY
+	if cp -a "$1" "$2/.new" && mv "$2/.new" "$2/${1##*/}"; then
+		rm "$1"
+	else
+		rm -f "$2/.new"
+		return 1
+	fi
+}
+
+# The systemd log is in /run/log/journal. journalctl reads that and the card.
+save_journal() {
+	local f dir failed=0
+	# Closes the files in use and starts new ones
+	journalctl -q --rotate || return 1
+	for f in /run/log/journal/*/*@*.journal*; do
+		[ -e "$f" ] || continue
+		dir=${f%/*}
+		dir=$HDD_LOG/journal/${dir##*/}
+		mkdir -p "$dir"
+		if ! copy_journal_file "$f" "$dir" 2> /dev/null; then
+			# The card is full: old logs make room for new ones
+			journalctl -q --directory="$dir" --vacuum-size=5M
+			copy_journal_file "$f" "$dir" || failed=1
+		fi
+	done
+	[ -z "$dir" ] || journalctl -q --directory="$dir" --vacuum-size="$JOURNAL_ON_CARD"
+	return $failed
+}
+
+write_to_card() {
+	local errors ok=0
+	errors=$(rsync -aXW --links --one-file-system \
+		--exclude lost+found --exclude /i96-log-in-ram.log --exclude /journal \
+		$RAM_LOG/ $HDD_LOG/ 2>&1)
+	case $? in
+		0 | 24) ;;	# 24: a file was deleted meanwhile
+		*) report "error: not all logs are on the card: $(echo "$errors" | head -1)"; ok=1 ;;
+	esac
+	save_journal || { report "error: the systemd log is not on the card"; ok=1; }
+	sync -f $HDD_LOG
+	touch $WRITTEN
+	return $ok
+}
+
+start() {
+	local dev where
+	[ "$ENABLED" = true ] || exit 0
+	[ ! -e $ACTIVE ] || exit 0
+	mkdir -p $HDD_LOG
+	mount --bind $RAM_LOG $HDD_LOG && mount --make-private $HDD_LOG || exit 1
+	if dev=$(zram_disk) && mount -o discard,nosuid,noexec,nodev "$dev" $RAM_LOG; then
+		where="$dev, compressed"
+	elif mount -t tmpfs -o nosuid,noexec,nodev,mode=0755,size="$SIZE" i96-log-in-ram $RAM_LOG; then
+		where=tmpfs
+	else
+		umount $HDD_LOG
+		rmdir $HDD_LOG
+		exit 1
+	fi
+	[ "$(stat -c %s $REPORT 2> /dev/null || echo 0)" -lt 65536 ] || : > $REPORT
+	# What logrotate has put aside stays on the card only
+	rsync -aXW --links --one-file-system --delete \
+		--exclude lost+found --exclude /i96-log-in-ram.log --exclude /journal \
+		--exclude '*.gz' --exclude '*.lz' --exclude '*.xz' --exclude '*.[0-9]' \
+		$HDD_LOG/ $RAM_LOG/ || report "error: not all logs are loaded"
+	recreate_logs
+	[ -d $HDD_LOG/journal ] || install -d -m 2755 -g systemd-journal $HDD_LOG/journal
+	ln -s $HDD_LOG/journal $RAM_LOG/journal
+	ln -s $HDD_LOG $ACTIVE
+	# Only if it was started by hand: at boot the systemd log is still in RAM
+	[ ! -e /run/systemd/journal/flushed ] || journalctl --relinquish-var
+	report "/var/log is in RAM ($where, $SIZE)"
+}
+
+stop() {
+	local dev
+	[ -e $ACTIVE ] || exit 0
+	write_to_card && report "the logs are on the card"
+	rm $ACTIVE $WRITTEN
+	dev=$(findmnt -n -o SOURCE $RAM_LOG)
+	if umount $RAM_LOG 2> /dev/null; then
+		case $dev in /dev/zram*) zramctl --reset "$dev" ;; esac
+	else
+		umount -l $RAM_LOG
+	fi
+	umount -l $HDD_LOG
+	rmdir $HDD_LOG
+	# Without a shutdown the systemd log now goes to the card all the time
+	[ "$(systemctl is-system-running)" = stopping ] ||
+		systemctl --no-block start systemd-journal-flush.service
+}
+
+# Files that logrotate has just emptied or created are emptied in RAM too
+postrotate() {
+	local f
+	cd $HDD_LOG || exit 1
+	find . -path ./journal -prune -o -type f -cnewer $WRITTEN \
+		-not -name '*.[glx]z' -not -name '*.[0-9]*' -not -name i96-log-in-ram.log -print |
+	while IFS= read -r f; do
+		cat "$f" > "$RAM_LOG/$f"
+		chown --reference="$f" "$RAM_LOG/$f"
+		chmod --reference="$f" "$RAM_LOG/$f"
+		touch -r "$f" "$RAM_LOG/$f"
+	done
+}
+
+check() {
+	# Something has moved the systemd log to the card for good: back to RAM
+	[ -n "$(ls -A /run/log/journal 2> /dev/null)" ] || journalctl --relinquish-var
+
+	[ "$(df --output=pcent $RAM_LOG | tail -1 | tr -dc 0-9)" -ge $THRESHOLD ] || return 0
+	write_to_card
+	unshare -m sh -c "mount --bind $HDD_LOG $RAM_LOG && exec logrotate --force /etc/logrotate.conf"
+	find $RAM_LOG -xdev -type f \( -name '*.log' -o -name '*.xz' -o -name lastlog -o -name messages \
+		-o -name debug -o -name syslog -o -name btmp -o -name wtmp -o -name faillog -o -name firewalld \
+		-o -name mail.err -o -name mail.info -o -name mail.warning \) -exec truncate --size 0 {} +
+	find $RAM_LOG -xdev -type f \( -name '*.[0-9]' -o -name '*.gz' \) -delete
+	journalctl -q --vacuum-size=$JOURNAL_SMALL
+	find $HDD_LOG/journal -type f \( -name '*@*' -o -name '*~' \) -ctime +0 -delete
+	report "/var/log was $THRESHOLD % full, and is empty again"
+}
+
+# One at a time: a shutdown waits for the daily copy
+exec 9> /run/i96-log-in-ram.lock
+flock -w 30 9
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	write) [ ! -e $ACTIVE ] || write_to_card ;;
+	postrotate) [ ! -e $ACTIVE ] || postrotate ;;
+	check) [ ! -e $ACTIVE ] || check ;;
+	*)
+		echo "Usage: ${0##*/} start|stop|write|postrotate|check" >&2
+		exit 1
+		;;
+esac
